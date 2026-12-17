@@ -44,6 +44,7 @@ headers = {
 class LogicFromSite(object):
     proxyes = None
     session = requests.Session()
+    cffi_session = cffi_requests.Session(impersonate='chrome') if HAS_CURL_CFFI else None
     
 
     # 스케쥴러에서도 호출할 수 있고, 직접 RSS에서도 호출할수 있다
@@ -115,6 +116,8 @@ class LogicFromSite(object):
             cookie = site_instance.info['COOKIE']
 
         for p in range(max_page):
+            if p > 0:
+                sleep(1)
             url = LogicFromSite.get_board_url(site_instance, board, str(p+1))
             list_tag = xpath_dict['XPATH'][:xpath_dict['XPATH'].find('[%s]')]
             #list_tag = '/html/body/main/div/div/div[3]/div/table/tbody'
@@ -458,6 +461,41 @@ class LogicFromSite(object):
             logger.error(traceback.format_exc())
     
     @staticmethod
+    def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=3, retry_delay=1.5):
+        req_headers = {}
+        if referer:
+            req_headers['Referer'] = referer
+        if cookie is not None:
+            req_headers['Cookie'] = cookie
+
+        kwargs = {
+            'headers': req_headers if req_headers else None,
+            'verify': False,
+        }
+        if LogicFromSite.proxyes:
+            kwargs['proxies'] = LogicFromSite.proxyes
+
+        last_err = None
+        for attempt in range(max_retries):
+            try:
+                if LogicFromSite.cffi_session is None:
+                    LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
+                resp = LogicFromSite.cffi_session.get(url, **kwargs)
+                return resp.text
+            except Exception as e:
+                last_err = e
+                logger.warning('curl_cffi attempt %d/%d failed for %s: %s', attempt + 1, max_retries, url, e)
+                try:
+                    if LogicFromSite.cffi_session is not None:
+                        LogicFromSite.cffi_session.close()
+                except Exception:
+                    pass
+                LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
+                if attempt < max_retries - 1:
+                    sleep(retry_delay)
+        raise last_err
+
+    @staticmethod
     def get_html(url, referer=None, stream=False, cookie=None, selenium_tag=None):
         try:
             logger.debug('get_html :%s', url)
@@ -482,22 +520,7 @@ class LogicFromSite(object):
                 return page_content
             else:
                 if HAS_CURL_CFFI:
-                    req_headers = {}
-                    if referer:
-                        req_headers['Referer'] = referer
-                    if cookie is not None:
-                        req_headers['Cookie'] = cookie
-
-                    kwargs = {
-                        'headers': req_headers if req_headers else None,
-                        'verify': False,
-                        'impersonate': 'chrome',
-                    }
-                    if LogicFromSite.proxyes:
-                        kwargs['proxies'] = LogicFromSite.proxyes
-
-                    page_content = cffi_requests.get(url, **kwargs)
-                    data = page_content.text
+                    data = LogicFromSite._request_with_curl_cffi(url, referer=referer, cookie=cookie)
                 else:
                     req_headers = headers.copy()
                     req_headers['Referer'] = '' if referer is None else referer
