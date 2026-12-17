@@ -8,6 +8,9 @@ import logging
 import json
 import time
 import threading
+import importlib
+import subprocess
+import sys
 
 # third-party
 from pytz import timezone
@@ -47,7 +50,39 @@ class Logic(object):
         'max_page' : '5',
         'scheduler_count' : '1',
     }
-    
+
+
+    @staticmethod
+    def ensure_package(import_name, pip_name=None):
+        target_pip = pip_name or import_name
+        try:
+            importlib.import_module(import_name)
+            return True
+        except ImportError:
+            pass
+
+        try:
+            logger.info('%s 패키지 미설치, 자동 설치 시도: %s', package_name, target_pip)
+            cmd = [sys.executable, '-m', 'pip', 'install', '--no-input', target_pip]
+            result = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=180
+            )
+            if result.returncode == 0:
+                importlib.import_module(import_name)
+                logger.info('%s 패키지 설치 완료: %s', package_name, target_pip)
+                return True
+            else:
+                logger.error('%s 패키지 설치 실패 (%s): %s', package_name, target_pip, result.stdout)
+                return False
+        except Exception as e:
+            logger.error('%s 패키지 자동 설치 중 예외 (%s): %s', package_name, target_pip, e)
+            logger.error(traceback.format_exc())
+            return False
+
 
     @staticmethod
     def db_init():
@@ -65,6 +100,7 @@ class Logic(object):
     def plugin_load():
         try:
             logger.debug('%s plugin_load', package_name)
+            Logic.ensure_package('curl_cffi', 'curl-cffi')
             # DB 초기화
             Logic.db_init()
             Logic.migration()
@@ -179,5 +215,3 @@ class Logic(object):
             logger.error(traceback.format_exc())
     # 기본 구조 End
     ##################################################################
-
-     
