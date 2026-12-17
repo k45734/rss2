@@ -12,6 +12,12 @@ import requests
 from lxml import html
 from xml.sax.saxutils import escape, unescape
 
+try:
+    from curl_cffi import requests as cffi_requests
+    HAS_CURL_CFFI = True
+except ImportError:
+    HAS_CURL_CFFI = False
+
 # sjva 공용
 from framework import app, db, scheduler, path_data, py_urllib2, py_urllib#, celery
 from framework.job import Job
@@ -459,26 +465,61 @@ class LogicFromSite(object):
                 #if 'USE_SELENIUM' in site_instance.info['EXTRA']:
                 from system import SystemLogicSelenium
                 data = SystemLogicSelenium.get_pagesoruce_by_selenium(url, selenium_tag)
-
-            else:
-                headers['Referer'] = '' if referer is None else referer
+            elif stream:
+                req_headers = headers.copy()
+                req_headers['Referer'] = '' if referer is None else referer
                 if cookie is not None:
-                    headers['Cookie'] = cookie
+                    req_headers['Cookie'] = cookie
 
                 if LogicFromSite.proxyes:
-                    page_content = LogicFromSite.session.get(url, headers=headers, proxies=LogicFromSite.proxyes, stream=stream, verify=False)
+                    page_content = LogicFromSite.session.get(
+                        url, headers=req_headers, proxies=LogicFromSite.proxyes, stream=True, verify=False
+                    )
                 else:
-                    page_content = LogicFromSite.session.get(url, headers=headers, stream=stream, verify=False)
-                if cookie is not None:
-                    del headers['Cookie']
-                if stream:
-                    return page_content
-                data = page_content.text
+                    page_content = LogicFromSite.session.get(
+                        url, headers=req_headers, stream=True, verify=False
+                    )
+                return page_content
+            else:
+                if HAS_CURL_CFFI:
+                    req_headers = {}
+                    if referer:
+                        req_headers['Referer'] = referer
+                    if cookie is not None:
+                        req_headers['Cookie'] = cookie
+
+                    kwargs = {
+                        'headers': req_headers if req_headers else None,
+                        'verify': False,
+                        'impersonate': 'chrome',
+                    }
+                    if LogicFromSite.proxyes:
+                        kwargs['proxies'] = LogicFromSite.proxyes
+
+                    page_content = cffi_requests.get(url, **kwargs)
+                    data = page_content.text
+                else:
+                    req_headers = headers.copy()
+                    req_headers['Referer'] = '' if referer is None else referer
+                    if cookie is not None:
+                        req_headers['Cookie'] = cookie
+
+                    if LogicFromSite.proxyes:
+                        page_content = LogicFromSite.session.get(
+                            url, headers=req_headers, proxies=LogicFromSite.proxyes, stream=False, verify=False
+                        )
+                    else:
+                        page_content = LogicFromSite.session.get(
+                            url, headers=req_headers, stream=False, verify=False
+                        )
+                    data = page_content.text
             #logger.debug(data)
         except Exception as e:
             logger.error('Exception:%s', e)
             logger.error(traceback.format_exc())
             logger.error('Known..')
+            if stream:
+                return None
             data = LogicFromSite.get_data(url)
         return data
 
@@ -499,5 +540,3 @@ class LogicFromSite(object):
         except Exception as e:
             logger.error('Exception:%s', e)
             logger.error(traceback.format_exc())
-
-
