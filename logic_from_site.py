@@ -6,6 +6,7 @@ import re
 import logging
 from time import sleep
 import os
+from urllib.parse import urlparse
 
 # third-party
 import requests
@@ -32,20 +33,52 @@ from .model import ModelSetting
 
 #토렌트퐁 Accept 2개 필요함
 headers = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/71.0.3578.98 Safari/537.36',
-    'Accept' : 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36',
+    'Accept' : 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
     'Accept-Language' : 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
     'Referer' : '',
 #    'Cookie' :'over18=1'
-} 
+}
 
+
+def _normalize_proxies(proxy_url):
+    if not proxy_url or not isinstance(proxy_url, str):
+        return None
+    raw = proxy_url.strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.hostname or parsed.port is None:
+        return None
+    if not (0 <= parsed.port <= 65535):
+        return None
+    return {'http': raw, 'https': raw}
+
+
+def _is_cf_challenge(status_code, resp_headers, text):
+    mitigated = (resp_headers or {}).get('cf-mitigated', '').lower()
+    body = text or ''
+    return status_code == 403 and (
+        'challenge' in mitigated
+        or 'Just a moment...' in body
+        or 'cf_chl_opt' in body
+    )
 
 
 class LogicFromSite(object):
     proxyes = None
     session = requests.Session()
     cffi_session = cffi_requests.Session(impersonate='chrome') if HAS_CURL_CFFI else None
-    
+
+    DEFAULT_CF_HEADERS = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Upgrade-Insecure-Requests': '1',
+        'sec-ch-ua': '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
+        'sec-ch-ua-mobile': '?0',
+        'sec-ch-ua-platform': '"Windows"',
+    }
 
     # 스케쥴러에서도 호출할 수 있고, 직접 RSS에서도 호출할수 있다
     @staticmethod
@@ -60,8 +93,7 @@ class LogicFromSite(object):
                 if board.split('&')[0] in site_instance.info['BOARD_LIST']:
                     xpath_list_tag_name = site_instance.info['BOARD_LIST'][tmp]
             xpath_dict = site_instance.info[xpath_list_tag_name]
-            
-            
+
             bbs_list = LogicFromSite.__get_bbs_list(site_instance, board, max_page, max_id, xpath_dict, is_test=(max_count!=999))
             count = 0
             for item in bbs_list:
@@ -76,29 +108,28 @@ class LogicFromSite(object):
 
                     # Step 2. 마그넷 목록 생성
                     item['magnet'] = LogicFromSite.__get_magnet_list(data, tree, site_instance)
-                    
-                    # Step 3. 다운로드 목록 생성                
+
+                    # Step 3. 다운로드 목록 생성
                     item['download'] = LogicFromSite.__get_download_list(data, tree, site_instance, item)
 
-                    # Stem 4. Torrent_info
+                    # Step 4. Torrent_info
                     item['torrent_info'] = LogicFromSite.__get_torrent_info(item['magnet'], scheduler_instance)
 
-                    if 'SLEEP_5' in site_instance.info['EXTRA']: 
+                    if 'SLEEP_5' in site_instance.info['EXTRA']:
                         sleep(5)
                     if 'DELAY' in site_instance.info:
                         sleep(site_instance.info['DELAY'])
-                except Exception as e: 
+                except Exception as e:
                     logger.error('Exception:%s', e)
                     logger.error(traceback.format_exc())
                     item['magnet'] = None
-
 
                 count += 1
                 if count >= max_count:
                     break
 
             return bbs_list
-        except Exception as e: 
+        except Exception as e:
             logger.error('Exception:%s', e)
             logger.error(traceback.format_exc())
             return None
@@ -120,7 +151,6 @@ class LogicFromSite(object):
                 sleep(1)
             url = LogicFromSite.get_board_url(site_instance, board, str(p+1))
             list_tag = xpath_dict['XPATH'][:xpath_dict['XPATH'].find('[%s]')]
-            #list_tag = '/html/body/main/div/div/div[3]/div/table/tbody'
             logger.debug('list_tag : %s', list_tag)
 
             logger.debug('Url : %s', url)
@@ -129,41 +159,34 @@ class LogicFromSite(object):
                 tmp = SystemLogicSelenium.get_pagesoruce_by_selenium(url, list_tag)
             else:
                 tmp = LogicFromSite.get_html(url, cookie=cookie)
-            #logger.debug(tmp)
             tree = html.fromstring(tmp)
-            #tree = html.fromstring(LogicFromSite.get_html(url)))
 
-            
             lists = tree.xpath(list_tag)
 
             logger.debug('Count : %s', len(lists))
-            
+
             for i in range(index_start, len(lists)+1, index_step):
                 try:
                     a_tag = tree.xpath(xpath_dict['XPATH'] % i)
                     a_tag_index = len(a_tag)-1
-                    
+
                     if a_tag_index == -1:
                         logger.debug('a_tag_index : %s', a_tag_index)
                         continue
                     item = {}
-                    #
                     if 'TITLE_XPATH' in xpath_dict:
-
-                        #logger.debug(a_tag[a_tag_index].xpath(xpath_dict['TITLE_XPATH']))
                         if xpath_dict['TITLE_XPATH'].endswith('text()'):
                             logger.debug(a_tag[a_tag_index].xpath(xpath_dict['TITLE_XPATH']))
-
                             item['title'] = py_urllib.unquote(a_tag[a_tag_index].xpath(xpath_dict['TITLE_XPATH'])[-1]).strip()
                         else:
                             item['title'] = py_urllib.unquote(a_tag[a_tag_index].xpath(xpath_dict['TITLE_XPATH'])[0].text_content()).strip()
                     else:
                         item['title'] = py_urllib.unquote(a_tag[a_tag_index].text_content()).strip()
-                    
+
                     if 'TITLE_SUB' in xpath_dict:
                         item['title'] = re.sub(xpath_dict['TITLE_SUB'][0], xpath_dict['TITLE_SUB'][1], item['title']).strip()
 
-                    # 일반적이 제목 처리 후 정규식이 있으면 추출
+                    # 일반적 제목 처리 후 정규식이 있으면 추출
                     if 'TITLE_REGEX' in xpath_dict:
                         match = re.compile(xpath_dict['TITLE_REGEX']).search(item['title'])
                         if match:
@@ -171,18 +194,15 @@ class LogicFromSite(object):
 
                     item['url'] = a_tag[a_tag_index].attrib['href']
                     if 'DETAIL_URL_SUB' in site_instance.info:
-                        #item['url'] = item['url'].replace(site_instance.info['DETAIL_URL_RULE'][0], site_instance.info['DETAIL_URL_RULE'][1].format(URL=site_instance.info['TORRENT_SITE_URL']))
                         item['url'] = re.sub(site_instance.info['DETAIL_URL_SUB'][0], site_instance.info['DETAIL_URL_SUB'][1].format(URL=site_instance.info['TORRENT_SITE_URL']), item['url'])
-
 
                     if not item['url'].startswith('http'):
                         form = '%s%s' if item['url'].startswith('/') else '%s/%s'
                         item['url'] = form % (site_instance.info['TORRENT_SITE_URL'], item['url'])
-                    
+
                     item['id'] = ''
                     if 'ID_REGEX' in site_instance.info:
                         id_regexs = [site_instance.info['ID_REGEX']]
-                        #id_regexs.insert(0, site_instance.info['ID_REGEX'])
                     else:
                         id_regexs = [r'wr_id\=(?P<id>\d+)', r'\/(?P<id>\d+)\.html', r'\/(?P<id>\d+)$']
                     for regex in id_regexs:
@@ -196,7 +216,7 @@ class LogicFromSite(object):
                             if match:
                                 item['id'] = match.group('id')
                                 break
-                    
+
                     logger.debug('ID : %s, TITLE : %s', item['id'], item['title'])
                     if item['id'].strip() == '':
                         continue
@@ -204,7 +224,6 @@ class LogicFromSite(object):
                         bbs_list.append(item)
                     else:
                         if 'USING_BOARD_CHAR_ID' in site_instance.info['EXTRA']:
-                            # javdb
                             from .model import ModelBbs2
                             entity = ModelBbs2.get(site=site_instance.info['NAME'], board=board, board_char_id=item['id'])
                             if entity is None:
@@ -213,7 +232,6 @@ class LogicFromSite(object):
                             else:
                                 logger.debug('> exist..')
                         else:
-                            # 2019-04-04 토렌트퐁
                             try:
                                 if 'NO_BREAK_BY_MAX_ID' in site_instance.info['EXTRA']:
                                     if int(item['id']) <= max_id:
@@ -226,10 +244,9 @@ class LogicFromSite(object):
                                         stop_by_maxid = True
                                         break
                                     bbs_list.append(item)
-                                    #logger.debug(item)
                             except Exception as e:
                                 logger.error('Exception:%s', e)
-                                logger.error(traceback.format_exc())            
+                                logger.error(traceback.format_exc())
                 except Exception as e:
                     logger.error('Exception:%s', e)
                     logger.error(traceback.format_exc())
@@ -239,8 +256,7 @@ class LogicFromSite(object):
         logger.debug('Last count :%s', len(bbs_list))
         return bbs_list
 
-
-    # Step2. 마그넷 목록을 생성한다.
+    # Step 2. 마그넷 목록을 생성한다.
     @staticmethod
     def __get_magnet_list(html, tree, site_instance):
         magnet_list = []
@@ -250,26 +266,18 @@ class LogicFromSite(object):
                     link_element = tree.xpath("//a[starts-with(@href,'magnet')]")
                     if link_element:
                         for magnet in link_element:
-                            # text가 None인걸로 판단하면 안된다.
-                            # 텍스트가 child tag 안에 있을 수 있음.
-                            #if magnet.text is None or not magnet.text.startswith('magnet'): 
-                            #    break
                             if 'MAGNET_EXIST_ON_LIST' in site_instance.info['EXTRA']:
                                 if magnet.text is None or not magnet.text.startswith('magnet'):
                                     break
                             tmp = (magnet.attrib['href']).lower()[:60]
                             if tmp not in magnet_list:
                                 magnet_list.append(tmp)
-                            #logger.debug('MARNET : %s', item['magnet'])
-                    
-                    #2020-09-17 javdb 동명 컨텐츠 너무 많이 뜸
+
                     if len(magnet_list) > 3:
                         magnet_list = magnet_list[:3]
                 except Exception as e:
                     logger.debug('Exception:%s', e)
                     logger.debug(traceback.format_exc())
-            #마그넷 regex
-            #elif site['HOW'] == 'USING_MAGNET_REGAX':
             else:
                 try:
                     match = re.compile(site_instance.info['MAGNET_REGAX'][0]).findall(html)
@@ -277,18 +285,15 @@ class LogicFromSite(object):
                         tmp = (site_instance.info['MAGNET_REGAX'][1] % m).lower()
                         if tmp not in magnet_list:
                             magnet_list.append(tmp)
-                    #logger.debug('MARNET : %s', magnet_list)
                 except Exception as e:
                     logger.debug('Exception:%s', e)
                     logger.debug(traceback.format_exc())
-            # 2020-12-23
             if 'MAGNET_ONLY_ONE_LAST' in site_instance.info['EXTRA']:
                 magnet_list = [magnet_list[-1]]
         except Exception as e:
             logger.debug('Exception:%s', e)
             logger.debug(traceback.format_exc())
         return magnet_list
-
 
     # Step 3. 다운로드 목록 생성
     @staticmethod
@@ -297,15 +302,8 @@ class LogicFromSite(object):
         try:
             if 'DOWNLOAD_REGEX' not in site_instance.info:
                 return download_list
-            #logger.debug(html)
-            #tmp = html.find('a href="https://www.rgtorrent.me/bbs/download.php')
-            #if tmp != -1:
-            #    logger.debug(html[tmp-300:tmp+300])
-            #logger.debug(site_instance.info['DOWNLOAD_REGEX'])
             tmp = re.compile(site_instance.info['DOWNLOAD_REGEX'], re.MULTILINE).finditer(html)
             for t in tmp:
-                #logger.debug(t.group('url'))
-                #logger.debug(t.group('filename'))
                 if t.group('filename').strip() == '':
                     continue
                 entity = {}
@@ -328,12 +326,10 @@ class LogicFromSite(object):
                         exist = True
                         break
                 if not exist:
-                    if app.config['config']['is_server'] and len(item['magnet'])>0:# or True:
+                    if app.config['config']['is_server'] and len(item['magnet'])>0:
                         try:
                             ext = os.path.splitext(entity['filename'])[1].lower()
-                            #item['magnet']
                             if ext in ['.smi', '.srt', '.ass']:
-                            #if True:
                                 import io
                                 if 'USE_SELENIUM' in site_instance.info['EXTRA']:
                                     from system import SystemLogicSelenium
@@ -343,16 +339,15 @@ class LogicFromSite(object):
                                     time.sleep(10)
                                     files = SystemLogicSelenium.get_downloaded_files()
                                     logger.debug(files)
-                                    # 파일확인
                                     filename_no_ext = os.path.splitext(entity['filename'].split('/')[-1])
                                     file_index = 0
                                     for idx, value in enumerate(files):
                                         if value.find(filename_no_ext[0]) != -1:
-                                            file_index =  idx
+                                            file_index = idx
                                             break
                                     logger.debug('fileindex : %s', file_index)
                                     content = SystemLogicSelenium.get_file_content(files[file_index])
-                                    
+
                                     byteio = io.BytesIO()
                                     byteio.write(content)
                                 else:
@@ -378,14 +373,10 @@ class LogicFromSite(object):
     def __get_torrent_info(magnet_list, scheduler_instance):
         ret = None
         try:
-            #if not ModelSetting.get_bool('use_torrent_info'):
-            #    return ret
-            # 스케쥴링
             if scheduler_instance is not None:
                 if not scheduler_instance.use_torrent_info:
                     return ret
             else:
-                #테스트
                 if not ModelSetting.get_bool('use_torrent_info'):
                     return ret
 
@@ -401,10 +392,9 @@ class LogicFromSite(object):
                         logger.debug('Timeout..')
                     if tmp is not None:
                         break
-                    
+
                 if tmp is not None:
                     ret.append(tmp)
-                    #ret[m] = tmp
         except Exception as e:
             logger.debug('Exception:%s', e)
             logger.debug(traceback.format_exc())
@@ -449,31 +439,50 @@ class LogicFromSite(object):
                     flag = True
             else:
                 flag = ModelSetting.get_bool('use_proxy')
-            if flag:
-                LogicFromSite.proxyes = { 
-                "http"  : proxy_url, 
-                "https" : proxy_url, 
-                }
-            else:
-                LogicFromSite.proxyes = None
+
+            LogicFromSite.proxyes = _normalize_proxies(proxy_url) if flag else None
+            if flag and LogicFromSite.proxyes is None:
+                logger.warning('Invalid proxy_url ignored: %r', proxy_url)
         except Exception as e:
             logger.error('Exception:%s', e)
             logger.error(traceback.format_exc())
-    
+
+    @staticmethod
+    def _resolve_cookie(cookie=None):
+        if cookie:
+            return cookie
+        env_cookie = os.getenv('TORRENTSEE_COOKIE', '').strip()
+        if env_cookie:
+            return env_cookie
+        try:
+            setting_cookie = (ModelSetting.get('cf_cookie') or '').strip()
+            if setting_cookie:
+                return setting_cookie
+        except Exception:
+            pass
+        return None
+
     @staticmethod
     def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=3, retry_delay=1.5):
-        req_headers = {}
+        req_headers = dict(LogicFromSite.DEFAULT_CF_HEADERS)
         if referer:
             req_headers['Referer'] = referer
-        if cookie is not None:
-            req_headers['Cookie'] = cookie
+
+        resolved_cookie = LogicFromSite._resolve_cookie(cookie)
+        if resolved_cookie:
+            req_headers['Cookie'] = resolved_cookie
 
         kwargs = {
-            'headers': req_headers if req_headers else None,
+            'headers': req_headers,
             'verify': False,
+            'timeout': 15,
         }
-        if LogicFromSite.proxyes:
-            kwargs['proxies'] = LogicFromSite.proxyes
+        proxy_candidate = None
+        if isinstance(LogicFromSite.proxyes, dict):
+            proxy_candidate = LogicFromSite.proxyes.get('https') or LogicFromSite.proxyes.get('http')
+        normalized_proxies = _normalize_proxies(proxy_candidate)
+        if normalized_proxies:
+            kwargs['proxies'] = normalized_proxies
 
         last_err = None
         for attempt in range(max_retries):
@@ -481,7 +490,10 @@ class LogicFromSite(object):
                 if LogicFromSite.cffi_session is None:
                     LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
                 resp = LogicFromSite.cffi_session.get(url, **kwargs)
-                return resp.text
+                body = resp.text or ''
+                if _is_cf_challenge(resp.status_code, resp.headers, body):
+                    raise RuntimeError(f'Cloudflare 403 challenge on {url}')
+                return body
             except Exception as e:
                 last_err = e
                 logger.warning('curl_cffi attempt %d/%d failed for %s: %s', attempt + 1, max_retries, url, e)
@@ -500,14 +512,14 @@ class LogicFromSite(object):
         try:
             logger.debug('get_html :%s', url)
             if selenium_tag:
-                #if 'USE_SELENIUM' in site_instance.info['EXTRA']:
                 from system import SystemLogicSelenium
                 data = SystemLogicSelenium.get_pagesoruce_by_selenium(url, selenium_tag)
             elif stream:
                 req_headers = headers.copy()
                 req_headers['Referer'] = '' if referer is None else referer
-                if cookie is not None:
-                    req_headers['Cookie'] = cookie
+                resolved_cookie = LogicFromSite._resolve_cookie(cookie)
+                if resolved_cookie:
+                    req_headers['Cookie'] = resolved_cookie
 
                 if LogicFromSite.proxyes:
                     page_content = LogicFromSite.session.get(
@@ -524,8 +536,9 @@ class LogicFromSite(object):
                 else:
                     req_headers = headers.copy()
                     req_headers['Referer'] = '' if referer is None else referer
-                    if cookie is not None:
-                        req_headers['Cookie'] = cookie
+                    resolved_cookie = LogicFromSite._resolve_cookie(cookie)
+                    if resolved_cookie:
+                        req_headers['Cookie'] = resolved_cookie
 
                     if LogicFromSite.proxyes:
                         page_content = LogicFromSite.session.get(
@@ -536,13 +549,14 @@ class LogicFromSite(object):
                             url, headers=req_headers, stream=False, verify=False
                         )
                     data = page_content.text
-            #logger.debug(data)
         except Exception as e:
             logger.error('Exception:%s', e)
             logger.error(traceback.format_exc())
             logger.error('Known..')
             if stream:
                 return None
+            if 'Cloudflare 403 challenge' in str(e):
+                raise
             data = LogicFromSite.get_data(url)
         return data
 
