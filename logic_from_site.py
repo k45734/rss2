@@ -461,11 +461,13 @@ class LogicFromSite(object):
             logger.error(traceback.format_exc())
     
     @staticmethod
-    def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=3, retry_delay=1.5):
+    def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=1, retry_delay=1.5):
         req_headers = {}
         if referer:
             req_headers['Referer'] = referer
-        if cookie is not None:
+        if not cookie:
+            cookie = os.environ.get('TORRENTSEE_COOKIE')
+        if cookie:
             req_headers['Cookie'] = cookie
 
         kwargs = {
@@ -475,25 +477,13 @@ class LogicFromSite(object):
         if LogicFromSite.proxyes:
             kwargs['proxies'] = LogicFromSite.proxyes
 
-        last_err = None
-        for attempt in range(max_retries):
-            try:
-                if LogicFromSite.cffi_session is None:
-                    LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
-                resp = LogicFromSite.cffi_session.get(url, **kwargs)
-                return resp.text
-            except Exception as e:
-                last_err = e
-                logger.warning('curl_cffi attempt %d/%d failed for %s: %s', attempt + 1, max_retries, url, e)
-                try:
-                    if LogicFromSite.cffi_session is not None:
-                        LogicFromSite.cffi_session.close()
-                except Exception:
-                    pass
-                LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
-                if attempt < max_retries - 1:
-                    sleep(retry_delay)
-        raise last_err
+        if LogicFromSite.cffi_session is None:
+            LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
+        resp = LogicFromSite.cffi_session.get(url, **kwargs)
+
+        if resp.status_code == 403 or 'Just a moment...' in resp.text or '_cf_chl_opt' in resp.text:
+            raise RuntimeError(f'Cloudflare challenge ({resp.status_code}) on {url}')
+        return resp.text
 
     @staticmethod
     def get_html(url, referer=None, stream=False, cookie=None, selenium_tag=None):
