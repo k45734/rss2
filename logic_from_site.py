@@ -129,7 +129,7 @@ class LogicFromSite(object):
                 tmp = SystemLogicSelenium.get_pagesoruce_by_selenium(url, list_tag)
             else:
                 tmp = LogicFromSite.get_html(url, cookie=cookie)
-            #logger.debug(tmp)
+            logger.debug(tmp)
             tree = html.fromstring(tmp)
             #tree = html.fromstring(LogicFromSite.get_html(url)))
 
