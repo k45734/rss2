@@ -462,69 +462,37 @@ class LogicFromSite(object):
     
     @staticmethod
     def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=3, retry_delay=1.5):
-
         req_headers = {}
-
         if referer:
-
             req_headers['Referer'] = referer
-
         if cookie is not None:
-
             req_headers['Cookie'] = cookie
 
- 
-
         kwargs = {
-
             'headers': req_headers if req_headers else None,
-
             'verify': False,
-
         }
-
         if LogicFromSite.proxyes:
-
             kwargs['proxies'] = LogicFromSite.proxyes
 
- 
-
         last_err = None
-
         for attempt in range(max_retries):
-
             try:
-
                 if LogicFromSite.cffi_session is None:
-
                     LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
-
                 resp = LogicFromSite.cffi_session.get(url, **kwargs)
-
                 return resp.text
-
             except Exception as e:
-
                 last_err = e
-
                 logger.warning('curl_cffi attempt %d/%d failed for %s: %s', attempt + 1, max_retries, url, e)
-
                 try:
-
                     if LogicFromSite.cffi_session is not None:
-
                         LogicFromSite.cffi_session.close()
-
                 except Exception:
-
                     pass
-
                 LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
-
                 if attempt < max_retries - 1:
-
                     sleep(retry_delay)
-
         raise last_err
 
     @staticmethod
