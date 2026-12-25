@@ -44,6 +44,12 @@ class LogicFromSite(object):
     session = requests.Session()
     cffi_session = cffi_requests.Session(impersonate='chrome') if HAS_CURL_CFFI else None
 
+    # FlareSolverr 설정
+    flaresolverr_url = os.environ.get('FLARESOLVERR_URL', '').strip()
+    flaresolverr_retries = 3
+    flaresolverr_timeout_ms = 60000
+    flaresolverr_ua = None
+
     # 스케줄러에서도 호출할 수 있고, 직접 RSS에서도 호출할 수 있다
     @staticmethod
     def get_list(site_instance, board, query=None, page=1, max_id=0, max_count=999, scheduler_instance=None):
@@ -463,10 +469,94 @@ class LogicFromSite(object):
             logger.error(traceback.format_exc())
 
     @staticmethod
+    def _get_flaresolverr_url():
+        if LogicFromSite.flaresolverr_url:
+            return LogicFromSite.flaresolverr_url.rstrip('/')
+        try:
+            val = (ModelSetting.get('flaresolverr_url') or '').strip()
+            if val:
+                return val.rstrip('/')
+        except Exception:
+            pass
+        return os.environ.get('FLARESOLVERR_URL', '').strip().rstrip('/')
+
+    @staticmethod
+    def _is_challenge_response(status_code, text):
+        if status_code in (451, 403, 503):
+            return True
+        low = (text or '').lower()
+        return any(m in low for m in (
+            'just a moment...',
+            '_cf_chl_opt',
+            'challenges.cloudflare.com',
+            '/cdn-cgi/challenge-platform/',
+        ))
+
+    @staticmethod
+    def _solve_with_flaresolverr(url):
+        solver_base = LogicFromSite._get_flaresolverr_url()
+        if not solver_base:
+            return None
+
+        payload = {
+            'cmd': 'request.get',
+            'url': url,
+            'maxTimeout': LogicFromSite.flaresolverr_timeout_ms,
+        }
+        proxy_url = (LogicFromSite.proxyes or {}).get('https') or (LogicFromSite.proxyes or {}).get('http')
+        if proxy_url:
+            payload['proxy'] = {'url': proxy_url}
+
+        resp = requests.post(
+            f'{solver_base}/v1',
+            json=payload,
+            timeout=(LogicFromSite.flaresolverr_timeout_ms / 1000.0) + 15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get('status') != 'ok':
+            raise RuntimeError(data.get('message') or 'FlareSolverr non-ok')
+        return data.get('solution') or {}
+
+    @staticmethod
+    def _apply_flaresolverr_solution(solution):
+        if not solution or not HAS_CURL_CFFI:
+            return
+        ua = solution.get('userAgent')
+        if ua:
+            LogicFromSite.flaresolverr_ua = ua
+
+        try:
+            if LogicFromSite.cffi_session is not None:
+                LogicFromSite.cffi_session.close()
+        except Exception:
+            pass
+        LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
+
+        for c in solution.get('cookies') or []:
+            name = c.get('name')
+            if not name:
+                continue
+            try:
+                LogicFromSite.cffi_session.cookies.set(
+                    name,
+                    c.get('value', ''),
+                    domain=c.get('domain'),
+                    path=c.get('path') or '/',
+                )
+            except Exception:
+                try:
+                    LogicFromSite.cffi_session.cookies.set(name, c.get('value', ''))
+                except Exception:
+                    pass
+
+    @staticmethod
     def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=2, retry_delay=1.5):
         req_headers = {}
         if referer:
             req_headers['Referer'] = referer
+        if LogicFromSite.flaresolverr_ua:
+            req_headers['User-Agent'] = LogicFromSite.flaresolverr_ua
         if not cookie:
             cookie = os.environ.get('TORRENTSEE_COOKIE')
         if cookie:
@@ -480,15 +570,18 @@ class LogicFromSite(object):
             kwargs['proxies'] = LogicFromSite.proxyes
 
         last_err = None
+        resp = None
+        text = ''
         for attempt in range(max_retries):
             try:
                 if LogicFromSite.cffi_session is None:
                     LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
                 resp = LogicFromSite.cffi_session.get(url, **kwargs)
-                text = resp.text
-                if resp.status_code in (403, 503) or 'Just a moment...' in text or '_cf_chl_opt' in text:
-                    logger.warning('Cloudflare challenge (%s) on %s', resp.status_code, url)
-                return text
+                text = resp.text or ''
+                if not LogicFromSite._is_challenge_response(resp.status_code, text):
+                    return text
+                logger.warning('Challenge (%s) on %s', resp.status_code, url)
+                break
             except Exception as e:
                 last_err = e
                 logger.warning('curl_cffi attempt %d/%d failed for %s: %s', attempt + 1, max_retries, url, e)
@@ -500,7 +593,45 @@ class LogicFromSite(object):
                 LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
                 if attempt < max_retries - 1:
                     sleep(retry_delay)
-        raise last_err
+
+        if LogicFromSite._get_flaresolverr_url():
+            for attempt in range(1, LogicFromSite.flaresolverr_retries + 1):
+                try:
+                    sol = LogicFromSite._solve_with_flaresolverr(url)
+                    LogicFromSite._apply_flaresolverr_solution(sol)
+
+                    verify_headers = {}
+                    if referer:
+                        verify_headers['Referer'] = referer
+                    if LogicFromSite.flaresolverr_ua:
+                        verify_headers['User-Agent'] = LogicFromSite.flaresolverr_ua
+
+                    verify_kwargs = {
+                        'headers': verify_headers if verify_headers else None,
+                        'verify': False,
+                    }
+                    if LogicFromSite.proxyes:
+                        verify_kwargs['proxies'] = LogicFromSite.proxyes
+
+                    r2 = LogicFromSite.cffi_session.get(url, **verify_kwargs)
+                    text2 = r2.text or ''
+                    if not LogicFromSite._is_challenge_response(r2.status_code, text2):
+                        return text2
+
+                    sol_html = (sol or {}).get('response') or ''
+                    if sol_html and not LogicFromSite._is_challenge_response(200, sol_html):
+                        return sol_html
+                except Exception as e:
+                    logger.warning(
+                        'FlareSolverr retry %d/%d failed for %s: %s',
+                        attempt, LogicFromSite.flaresolverr_retries, url, e
+                    )
+                if attempt < LogicFromSite.flaresolverr_retries:
+                    sleep(attempt * 2)
+
+        if last_err is not None and not text:
+            raise last_err
+        return text
 
     @staticmethod
     def get_html(url, referer=None, stream=False, cookie=None, selenium_tag=None):
