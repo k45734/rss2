@@ -494,7 +494,8 @@ class LogicFromSite(object):
 
     @staticmethod
     def _solve_with_flaresolverr(url):
-        solver_base = LogicFromSite._get_flaresolverr_url()
+        #solver_base = LogicFromSite._get_flaresolverr_url()
+        solver_base = LogicFromSite._get_flaresolverr_url(flaresolverr_url)
         if not solver_base:
             return None
 
