@@ -68,6 +68,7 @@ class LogicFromSite(object):
                 site_instance, board, max_page, max_id, xpath_dict, is_test=(max_count != 999)
             )
             count = 0
+            site_flaresolverr_url = site_instance.info.get('FLARESOLVERR_URL')
             for item in bbs_list:
                 try:
                     cookie = site_instance.info.get('COOKIE')
@@ -75,7 +76,12 @@ class LogicFromSite(object):
                     if 'USE_SELENIUM' in site_instance.info.get('EXTRA', []):
                         selenium_tag = site_instance.info.get('SELENIUM_WAIT_TAG')
 
-                    data = LogicFromSite.get_html(item['url'], cookie=cookie, selenium_tag=selenium_tag)
+                    data = LogicFromSite.get_html(
+                        item['url'],
+                        cookie=cookie,
+                        selenium_tag=selenium_tag,
+                        flaresolverr_url=site_flaresolverr_url,
+                    )
                     if not data:
                         logger.warning('Empty detail HTML for %s', item['url'])
                         item['magnet'] = None
@@ -121,6 +127,7 @@ class LogicFromSite(object):
         if 'FORCE_FIRST_PAGE' in extra:
             max_page = 1
         cookie = site_instance.info.get('COOKIE')
+        site_flaresolverr_url = site_instance.info.get('FLARESOLVERR_URL')
 
         for p in range(max_page):
             if p > 0:
@@ -143,7 +150,7 @@ class LogicFromSite(object):
                 from system import SystemLogicSelenium
                 tmp = SystemLogicSelenium.get_pagesoruce_by_selenium(url, list_tag)
             else:
-                tmp = LogicFromSite.get_html(url, cookie=cookie)
+                tmp = LogicFromSite.get_html(url, cookie=cookie, flaresolverr_url=site_flaresolverr_url)
 
             if not tmp:
                 logger.warning('Empty HTML for %s, skip page', url)
@@ -366,7 +373,12 @@ class LogicFromSite(object):
                                     byteio = io.BytesIO()
                                     byteio.write(content)
                                 else:
-                                    data = LogicFromSite.get_html(entity['link'], referer=item['url'], stream=True)
+                                    data = LogicFromSite.get_html(
+                                        entity['link'],
+                                        referer=item['url'],
+                                        stream=True,
+                                        flaresolverr_url=site_instance.info.get('FLARESOLVERR_URL'),
+                                    )
                                     byteio = io.BytesIO()
                                     for chunk in data.iter_content(1024):
                                         byteio.write(chunk)
@@ -484,7 +496,6 @@ class LogicFromSite(object):
             pass
         return os.environ.get('FLARESOLVERR_URL', '').strip().rstrip('/')
 
-
     @staticmethod
     def _is_challenge_response(status_code, text):
         if status_code in (451, 403, 503):
@@ -498,8 +509,7 @@ class LogicFromSite(object):
         ))
 
     @staticmethod
-    def _solve_with_flaresolverr(url):
-        #solver_base = LogicFromSite._get_flaresolverr_url()
+    def _solve_with_flaresolverr(url, flaresolverr_url=None):
         solver_base = LogicFromSite._get_flaresolverr_url(flaresolverr_url)
         if not solver_base:
             return None
@@ -557,7 +567,7 @@ class LogicFromSite(object):
                     pass
 
     @staticmethod
-    def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=2, retry_delay=1.5, flaresolverr_url=None,):
+    def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=2, retry_delay=1.5, flaresolverr_url=None):
         req_headers = {}
         if referer:
             req_headers['Referer'] = referer
@@ -600,11 +610,10 @@ class LogicFromSite(object):
                 if attempt < max_retries - 1:
                     sleep(retry_delay)
 
-        if LogicFromSite._get_flaresolverr_url():
+        if LogicFromSite._get_flaresolverr_url(flaresolverr_url):
             for attempt in range(1, LogicFromSite.flaresolverr_retries + 1):
                 try:
                     sol = LogicFromSite._solve_with_flaresolverr(url, flaresolverr_url=flaresolverr_url)
-
                     LogicFromSite._apply_flaresolverr_solution(sol)
 
                     verify_headers = {}
@@ -641,7 +650,7 @@ class LogicFromSite(object):
         return text
 
     @staticmethod
-    def get_html(url, referer=None, stream=False, cookie=None, selenium_tag=None):
+    def get_html(url, referer=None, stream=False, cookie=None, selenium_tag=None, flaresolverr_url=None):
         try:
             logger.debug('get_html :%s', url)
             if selenium_tag:
@@ -664,7 +673,12 @@ class LogicFromSite(object):
                 return page_content
             else:
                 if HAS_CURL_CFFI:
-                    data = LogicFromSite._request_with_curl_cffi(url, referer=referer, cookie=cookie, flaresolverr_url=flaresolverr_url)
+                    data = LogicFromSite._request_with_curl_cffi(
+                        url,
+                        referer=referer,
+                        cookie=cookie,
+                        flaresolverr_url=flaresolverr_url,
+                    )
                 else:
                     req_headers = headers.copy()
                     req_headers['Referer'] = '' if referer is None else referer
