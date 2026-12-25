@@ -379,6 +379,8 @@ class LogicFromSite(object):
                                         stream=True,
                                         flaresolverr_url=site_instance.info.get('FLARESOLVERR_URL'),
                                     )
+                                    if data is None:
+                                        continue
                                     byteio = io.BytesIO()
                                     for chunk in data.iter_content(1024):
                                         byteio.write(chunk)
