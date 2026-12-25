@@ -50,6 +50,14 @@ class LogicFromSite(object):
     flaresolverr_timeout_ms = 60000
     flaresolverr_ua = None
 
+    @staticmethod
+    def _should_use_flaresolverr(site_instance):
+        if site_instance is None:
+            return False
+        info = getattr(site_instance, 'info', None) or {}
+        extra = info.get('EXTRA', [])
+        return ('USE_FLARESOLVERR' in extra) or bool(info.get('USE_FLARESOLVERR'))
+
     # 스케줄러에서도 호출할 수 있고, 직접 RSS에서도 호출할 수 있다
     @staticmethod
     def get_list(site_instance, board, query=None, page=1, max_id=0, max_count=999, scheduler_instance=None):
@@ -69,6 +77,7 @@ class LogicFromSite(object):
             )
             count = 0
             site_flaresolverr_url = site_instance.info.get('FLARESOLVERR_URL')
+            use_flaresolverr = LogicFromSite._should_use_flaresolverr(site_instance)
             for item in bbs_list:
                 try:
                     cookie = site_instance.info.get('COOKIE')
@@ -81,6 +90,7 @@ class LogicFromSite(object):
                         cookie=cookie,
                         selenium_tag=selenium_tag,
                         flaresolverr_url=site_flaresolverr_url,
+                        use_flaresolverr=use_flaresolverr,
                     )
                     if not data:
                         logger.warning('Empty detail HTML for %s', item['url'])
@@ -128,6 +138,7 @@ class LogicFromSite(object):
             max_page = 1
         cookie = site_instance.info.get('COOKIE')
         site_flaresolverr_url = site_instance.info.get('FLARESOLVERR_URL')
+        use_flaresolverr = LogicFromSite._should_use_flaresolverr(site_instance)
 
         for p in range(max_page):
             if p > 0:
@@ -150,7 +161,12 @@ class LogicFromSite(object):
                 from system import SystemLogicSelenium
                 tmp = SystemLogicSelenium.get_pagesoruce_by_selenium(url, list_tag)
             else:
-                tmp = LogicFromSite.get_html(url, cookie=cookie, flaresolverr_url=site_flaresolverr_url)
+                tmp = LogicFromSite.get_html(
+                    url,
+                    cookie=cookie,
+                    flaresolverr_url=site_flaresolverr_url,
+                    use_flaresolverr=use_flaresolverr,
+                )
 
             if not tmp:
                 logger.warning('Empty HTML for %s, skip page', url)
@@ -378,6 +394,7 @@ class LogicFromSite(object):
                                         referer=item['url'],
                                         stream=True,
                                         flaresolverr_url=site_instance.info.get('FLARESOLVERR_URL'),
+                                        use_flaresolverr=LogicFromSite._should_use_flaresolverr(site_instance),
                                     )
                                     if data is None:
                                         continue
@@ -569,11 +586,19 @@ class LogicFromSite(object):
                     pass
 
     @staticmethod
-    def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=2, retry_delay=1.5, flaresolverr_url=None):
+    def _request_with_curl_cffi(
+        url,
+        referer=None,
+        cookie=None,
+        max_retries=2,
+        retry_delay=1.5,
+        flaresolverr_url=None,
+        use_flaresolverr=False,
+    ):
         req_headers = {}
         if referer:
             req_headers['Referer'] = referer
-        if LogicFromSite.flaresolverr_ua:
+        if use_flaresolverr and LogicFromSite.flaresolverr_ua:
             req_headers['User-Agent'] = LogicFromSite.flaresolverr_ua
         if not cookie:
             cookie = os.environ.get('TORRENTSEE_COOKIE')
@@ -612,10 +637,11 @@ class LogicFromSite(object):
                 if attempt < max_retries - 1:
                     sleep(retry_delay)
 
-        if LogicFromSite._get_flaresolverr_url(flaresolverr_url):
+        solver_url = LogicFromSite._get_flaresolverr_url(flaresolverr_url) if use_flaresolverr else None
+        if solver_url:
             for attempt in range(1, LogicFromSite.flaresolverr_retries + 1):
                 try:
-                    sol = LogicFromSite._solve_with_flaresolverr(url, flaresolverr_url=flaresolverr_url)
+                    sol = LogicFromSite._solve_with_flaresolverr(url, flaresolverr_url=solver_url)
                     LogicFromSite._apply_flaresolverr_solution(sol)
 
                     verify_headers = {}
@@ -652,7 +678,15 @@ class LogicFromSite(object):
         return text
 
     @staticmethod
-    def get_html(url, referer=None, stream=False, cookie=None, selenium_tag=None, flaresolverr_url=None):
+    def get_html(
+        url,
+        referer=None,
+        stream=False,
+        cookie=None,
+        selenium_tag=None,
+        flaresolverr_url=None,
+        use_flaresolverr=False,
+    ):
         try:
             logger.debug('get_html :%s', url)
             if selenium_tag:
@@ -680,6 +714,7 @@ class LogicFromSite(object):
                         referer=referer,
                         cookie=cookie,
                         flaresolverr_url=flaresolverr_url,
+                        use_flaresolverr=use_flaresolverr,
                     )
                 else:
                     req_headers = headers.copy()
@@ -731,3 +766,4 @@ class LogicFromSite(object):
         except Exception as e:
             logger.error('Exception:%s', e)
             logger.error(traceback.format_exc())
+
