@@ -557,7 +557,7 @@ class LogicFromSite(object):
                     pass
 
     @staticmethod
-    def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=2, retry_delay=1.5):
+    def _request_with_curl_cffi(url, referer=None, cookie=None, max_retries=2, retry_delay=1.5, flaresolverr_url=None,):
         req_headers = {}
         if referer:
             req_headers['Referer'] = referer
@@ -603,7 +603,8 @@ class LogicFromSite(object):
         if LogicFromSite._get_flaresolverr_url():
             for attempt in range(1, LogicFromSite.flaresolverr_retries + 1):
                 try:
-                    sol = LogicFromSite._solve_with_flaresolverr(url)
+                    sol = LogicFromSite._solve_with_flaresolverr(url, flaresolverr_url=flaresolverr_url)
+
                     LogicFromSite._apply_flaresolverr_solution(sol)
 
                     verify_headers = {}
@@ -663,7 +664,7 @@ class LogicFromSite(object):
                 return page_content
             else:
                 if HAS_CURL_CFFI:
-                    data = LogicFromSite._request_with_curl_cffi(url, referer=referer, cookie=cookie)
+                    data = LogicFromSite._request_with_curl_cffi(url, referer=referer, cookie=cookie, flaresolverr_url=flaresolverr_url)
                 else:
                     req_headers = headers.copy()
                     req_headers['Referer'] = '' if referer is None else referer
