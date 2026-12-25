@@ -469,7 +469,11 @@ class LogicFromSite(object):
             logger.error(traceback.format_exc())
 
     @staticmethod
-    def _get_flaresolverr_url():
+    def _get_flaresolverr_url(site_flaresolverr_url=None):
+        if site_flaresolverr_url:
+            val = str(site_flaresolverr_url).strip()
+            if val:
+                return val.rstrip('/')
         if LogicFromSite.flaresolverr_url:
             return LogicFromSite.flaresolverr_url.rstrip('/')
         try:
@@ -479,6 +483,7 @@ class LogicFromSite(object):
         except Exception:
             pass
         return os.environ.get('FLARESOLVERR_URL', '').strip().rstrip('/')
+
 
     @staticmethod
     def _is_challenge_response(status_code, text):
