@@ -151,6 +151,9 @@ class LogicFromSite(object):
             if p > 0:
                 sleep(1)
             url = LogicFromSite.get_board_url(site_instance, board, str(p + 1))
+            if not url:
+                logger.warning('Invalid board URL for board=%s, page=%s, skip page', board, p + 1)
+                continue
 
             raw_xpath = xpath_dict['XPATH']
             marker_idx = raw_xpath.find('[%s]')
@@ -596,6 +599,9 @@ class LogicFromSite(object):
         flaresolverr_url=None,
         use_flaresolverr=False,
     ):
+        if not url:
+            raise ValueError('Empty URL for curl_cffi request')
+
         req_headers = {}
         if referer:
             req_headers['Referer'] = referer
@@ -696,6 +702,8 @@ class LogicFromSite(object):
     ):
         try:
             logger.debug('get_html :%s', url)
+            if not url:
+                return None if stream else ''
             if selenium_tag:
                 from system import SystemLogicSelenium
                 data = SystemLogicSelenium.get_pagesoruce_by_selenium(url, selenium_tag)
@@ -752,12 +760,34 @@ class LogicFromSite(object):
     @staticmethod
     def get_board_url(site_instance, board, page):
         try:
-            if board == 'NONE':
+            if board == 'NONE' or board is None:
                 board = ''
-            base_url = (site_instance.info.get('TORRENT_SITE_URL') or '').rstrip('/')
-            rule = site_instance.info.get('BOARD_URL_RULE')
+            info = getattr(site_instance, 'info', None) or {}
+            base_url = (info.get('TORRENT_SITE_URL') or '').rstrip('/')
+            rule = info.get('BOARD_URL_RULE')
+
+            parts = str(board).split('&') if board else []
+            board_name_1 = parts[0] if len(parts) > 0 else ''
+            board_name_2 = parts[1] if len(parts) > 1 else ''
+
             if rule:
-                return rule.format(URL=base_url, BOARD=board, PAGE=page)
+                fmt_kwargs = {
+                    'URL': base_url,
+                    'BOARD': board,
+                    'BOARD_NAME_1': board_name_1,
+                    'BOARD_NAME_2': board_name_2,
+                    'PAGE': page,
+                }
+                for k, v in info.items():
+                    if isinstance(v, (str, int, float)) and k not in fmt_kwargs:
+                        fmt_kwargs[k] = v
+
+                return re.sub(
+                    r'\{([A-Za-z0-9_]+)\}',
+                    lambda m: str(fmt_kwargs.get(m.group(1), '')),
+                    rule,
+                )
+
             if board:
                 sep = '&' if '?' in board else '?'
                 return f'{base_url}/{board.lstrip("/")}{sep}page={page}'
