@@ -607,7 +607,7 @@ class LogicFromSite(object):
         url,
         referer=None,
         cookie=None,
-        max_retries=2,
+        max_retries=5,
         retry_delay=1.5,
         flaresolverr_url=None,
         use_flaresolverr=False,
