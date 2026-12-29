@@ -697,7 +697,7 @@ class LogicFromSite(object):
                             attempt, LogicFromSite.flaresolverr_retries, url, e
                         )
                     if attempt < LogicFromSite.flaresolverr_retries:
-                        sleep(attempt * 2)
+                        sleep(min(attempt * 2, 10))
 
         if last_err is not None and not text:
             raise last_err
@@ -741,6 +741,7 @@ class LogicFromSite(object):
                         url,
                         referer=referer,
                         cookie=cookie,
+                        max_retries=5,
                         flaresolverr_url=flaresolverr_url,
                         use_flaresolverr=use_flaresolverr,
                     )
