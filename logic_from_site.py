@@ -44,7 +44,7 @@ headers = {
 class LogicFromSite(object):
     proxyes = None
     session = requests.Session()
-    cffi_session = cffi_requests.Session(impersonate='chrome') if HAS_CURL_CFFI else None
+    cffi_session = None
 
     # FlareSolverr 설정
     flaresolverr_url = os.environ.get('FLARESOLVERR_URL', '').strip()
@@ -53,6 +53,19 @@ class LogicFromSite(object):
     flaresolverr_ua = None
     _flaresolverr_applied = False
     _flaresolverr_lock = threading.Lock()
+    _impersonate_profiles = ('chrome120', 'chrome116', 'chrome')
+
+    @staticmethod
+    def _create_cffi_session(profile=None):
+        if not HAS_CURL_CFFI:
+            return None
+        profiles = (profile,) if profile else LogicFromSite._impersonate_profiles
+        for p in profiles:
+            try:
+                return cffi_requests.Session(impersonate=p)
+            except Exception:
+                continue
+        return cffi_requests.Session()
 
     @staticmethod
     def _should_use_flaresolverr(site_instance):
@@ -566,7 +579,7 @@ class LogicFromSite(object):
                 LogicFromSite.cffi_session.close()
         except Exception:
             pass
-        LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
+        LogicFromSite.cffi_session = LogicFromSite._create_cffi_session()
 
         applied = False
         for c in solution.get('cookies') or []:
@@ -608,7 +621,6 @@ class LogicFromSite(object):
         if use_flaresolverr and LogicFromSite.flaresolverr_ua:
             req_headers['User-Agent'] = LogicFromSite.flaresolverr_ua
 
-        # FlareSolverr 쿠키가 이미 적용된 상태면 수동 Cookie 헤더로 덮어쓰지 않음
         if not (use_flaresolverr and LogicFromSite._flaresolverr_applied):
             manual_cookie = cookie or os.environ.get('TORRENTSEE_COOKIE')
             if manual_cookie:
@@ -628,7 +640,8 @@ class LogicFromSite(object):
         for attempt in range(max_retries):
             try:
                 if LogicFromSite.cffi_session is None:
-                    LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
+                    profile = LogicFromSite._impersonate_profiles[attempt % len(LogicFromSite._impersonate_profiles)]
+                    LogicFromSite.cffi_session = LogicFromSite._create_cffi_session(profile)
                 resp = LogicFromSite.cffi_session.get(url, **kwargs)
                 text = resp.text or ''
                 if not LogicFromSite._is_challenge_response(resp.status_code, text):
@@ -638,13 +651,14 @@ class LogicFromSite(object):
                 break
             except Exception as e:
                 last_err = e
+                need_solver = True
                 logger.warning('curl_cffi attempt %d/%d failed for %s: %s', attempt + 1, max_retries, url, e)
                 try:
                     if LogicFromSite.cffi_session is not None:
                         LogicFromSite.cffi_session.close()
                 except Exception:
                     pass
-                LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
+                LogicFromSite.cffi_session = None
                 if attempt < max_retries - 1:
                     sleep(retry_delay)
 
@@ -657,7 +671,6 @@ class LogicFromSite(object):
                         sol_html = (sol or {}).get('response') or ''
                         LogicFromSite._apply_flaresolverr_solution(sol)
 
-                        # FlareSolverr가 이미 정상 HTML을 준 경우 불필요한 r2 재요청을 줄임
                         if sol_html and not LogicFromSite._is_challenge_response(200, sol_html):
                             return sol_html
 
