@@ -3,14 +3,16 @@
 # python
 import traceback
 import re
-import logging
-from time import sleep
 import os
+import io
+import threading
+import time
+from time import sleep
 
 # third-party
 import requests
 from lxml import html
-from xml.sax.saxutils import escape, unescape
+from xml.sax.saxutils import unescape
 
 try:
     from curl_cffi import requests as cffi_requests
@@ -46,9 +48,11 @@ class LogicFromSite(object):
 
     # FlareSolverr 설정
     flaresolverr_url = os.environ.get('FLARESOLVERR_URL', '').strip()
-    flaresolverr_retries = 3
+    flaresolverr_retries = 2
     flaresolverr_timeout_ms = 60000
     flaresolverr_ua = None
+    _flaresolverr_applied = False
+    _flaresolverr_lock = threading.Lock()
 
     @staticmethod
     def _should_use_flaresolverr(site_instance):
@@ -75,6 +79,9 @@ class LogicFromSite(object):
             bbs_list = LogicFromSite.__get_bbs_list(
                 site_instance, board, max_page, max_id, xpath_dict, is_test=(max_count != 999)
             )
+            if not bbs_list:
+                return bbs_list or []
+
             count = 0
             site_flaresolverr_url = site_instance.info.get('FLARESOLVERR_URL')
             use_flaresolverr = LogicFromSite._should_use_flaresolverr(site_instance)
@@ -267,8 +274,7 @@ class LogicFromSite(object):
                                 if 'NO_BREAK_BY_MAX_ID' in extra:
                                     if int(item['id']) <= max_id:
                                         continue
-                                    else:
-                                        bbs_list.append(item)
+                                    bbs_list.append(item)
                                 else:
                                     if int(item['id']) <= max_id:
                                         logger.debug('STOP by MAX_ID(%s)', max_id)
@@ -289,7 +295,7 @@ class LogicFromSite(object):
 
     # Step 2. 마그넷 목록을 생성한다.
     @staticmethod
-    def __get_magnet_list(html, tree, site_instance):
+    def __get_magnet_list(html_text, tree, site_instance):
         magnet_list = []
         extra = site_instance.info.get('EXTRA', [])
         try:
@@ -311,7 +317,7 @@ class LogicFromSite(object):
                     logger.debug(traceback.format_exc())
             else:
                 try:
-                    match = re.compile(site_instance.info['MAGNET_REGAX'][0]).findall(html)
+                    match = re.compile(site_instance.info['MAGNET_REGAX'][0]).findall(html_text)
                     for m in match:
                         tmp = (site_instance.info['MAGNET_REGAX'][1] % m).lower()
                         if tmp not in magnet_list:
@@ -328,21 +334,19 @@ class LogicFromSite(object):
 
     # Step 3. 다운로드 목록 생성
     @staticmethod
-    def __get_download_list(html, tree, site_instance, item):
+    def __get_download_list(html_text, tree, site_instance, item):
         download_list = []
         try:
             if 'DOWNLOAD_REGEX' not in site_instance.info:
                 return download_list
-            tmp = re.compile(site_instance.info['DOWNLOAD_REGEX'], re.MULTILINE).finditer(html)
+            tmp = re.compile(site_instance.info['DOWNLOAD_REGEX'], re.MULTILINE).finditer(html_text)
             for t in tmp:
                 if t.group('filename').strip() == '':
                     continue
                 entity = {}
-                entity['link'] = py_urllib.unquote(t.group('url').strip()).strip()
-                entity['link'] = unescape(entity['link'])
+                entity['link'] = unescape(py_urllib.unquote(t.group('url').strip()).strip())
                 logger.debug(entity['link'])
-                entity['filename'] = py_urllib.unquote(t.group('filename').strip())
-                entity['filename'] = unescape(entity['filename'])
+                entity['filename'] = unescape(py_urllib.unquote(t.group('filename').strip()))
                 if 'DOWNLOAD_URL_SUB' in site_instance.info:
                     logger.debug(entity['link'])
                     entity['link'] = re.sub(
@@ -359,22 +363,16 @@ class LogicFromSite(object):
                         site_instance.info['FILENAME_SUB'][1],
                         entity['filename']
                     ).strip()
-                exist = False
-                for tt in download_list:
-                    if tt['link'] == entity['link']:
-                        exist = True
-                        break
+                exist = any(tt['link'] == entity['link'] for tt in download_list)
                 if not exist:
                     if app.config['config']['is_server'] and len(item.get('magnet') or []) > 0:
                         try:
                             ext = os.path.splitext(entity['filename'])[1].lower()
                             if ext in ['.smi', '.srt', '.ass']:
-                                import io
                                 if 'USE_SELENIUM' in site_instance.info.get('EXTRA', []):
                                     from system import SystemLogicSelenium
                                     driver = SystemLogicSelenium.get_driver()
                                     driver.get(entity['link'])
-                                    import time
                                     time.sleep(10)
                                     files = SystemLogicSelenium.get_downloaded_files()
                                     logger.debug(files)
@@ -386,21 +384,23 @@ class LogicFromSite(object):
                                             break
                                     logger.debug('fileindex : %s', file_index)
                                     content = SystemLogicSelenium.get_file_content(files[file_index])
-                                    byteio = io.BytesIO()
-                                    byteio.write(content)
+                                    byteio = io.BytesIO(content)
                                 else:
-                                    data = LogicFromSite.get_html(
+                                    resp = LogicFromSite.get_html(
                                         entity['link'],
                                         referer=item['url'],
                                         stream=True,
                                         flaresolverr_url=site_instance.info.get('FLARESOLVERR_URL'),
                                         use_flaresolverr=LogicFromSite._should_use_flaresolverr(site_instance),
                                     )
-                                    if data is None:
+                                    if resp is None:
                                         continue
                                     byteio = io.BytesIO()
-                                    for chunk in data.iter_content(1024):
-                                        byteio.write(chunk)
+                                    try:
+                                        for chunk in resp.iter_content(1024):
+                                            byteio.write(chunk)
+                                    finally:
+                                        resp.close()
                                 from tool_expand import ToolExpandDiscord
                                 entity['direct_url'] = ToolExpandDiscord.discord_cdn(
                                     byteio=byteio,
@@ -435,13 +435,10 @@ class LogicFromSite(object):
             for m in magnet_list:
                 logger.debug('Get_torrent_info:%s', m)
                 tmp = None
-                for _ in range(1):
-                    try:
-                        tmp = TorrentInfoLogic.parse_magnet_uri(m, no_cache=True)
-                    except Exception:
-                        logger.debug('Timeout..')
-                    if tmp is not None:
-                        break
+                try:
+                    tmp = TorrentInfoLogic.parse_magnet_uri(m, no_cache=True)
+                except Exception:
+                    logger.debug('Timeout..')
                 if tmp is not None:
                     ret.append(tmp)
         except Exception as e:
@@ -461,16 +458,16 @@ class LogicFromSite(object):
             except Exception as e:
                 logger.debug('Exception:%s', e)
                 logger.debug(traceback.format_exc())
-                try:
-                    data = py_urllib2.urlopen(request, headers=headers, context=ssl.SSLContext(ssl.PROTOCOL_TLSv1)).read()
-                except Exception:
+                for ctx in (
+                    ssl.SSLContext(ssl.PROTOCOL_TLSv1),
+                    ssl.SSLContext(ssl.PROTOCOL_TLSv1_2),
+                    ssl.SSLContext(ssl.PROTOCOL_TLSv1_3),
+                ):
                     try:
-                        data = py_urllib2.urlopen(request, headers=headers, context=ssl.SSLContext(ssl.PROTOCOL_TLSv1_2)).read()
+                        data = py_urllib2.urlopen(request, headers=headers, context=ctx).read()
+                        break
                     except Exception:
-                        try:
-                            data = py_urllib2.urlopen(request, headers=headers, context=ssl.SSLContext(ssl.PROTOCOL_TLSv1_3)).read()
-                        except Exception:
-                            pass
+                        pass
             if data is not None:
                 return data
             sleep(5)
@@ -488,10 +485,10 @@ class LogicFromSite(object):
                     flag = True
             else:
                 flag = ModelSetting.get_bool('use_proxy')
-            if flag:
+            if flag and proxy_url:
                 LogicFromSite.proxyes = {
-                    "http": proxy_url,
-                    "https": proxy_url,
+                    'http': proxy_url,
+                    'https': proxy_url,
                 }
             else:
                 LogicFromSite.proxyes = None
@@ -568,6 +565,7 @@ class LogicFromSite(object):
             pass
         LogicFromSite.cffi_session = cffi_requests.Session(impersonate='chrome')
 
+        applied = False
         for c in solution.get('cookies') or []:
             name = c.get('name')
             if not name:
@@ -579,11 +577,14 @@ class LogicFromSite(object):
                     domain=c.get('domain'),
                     path=c.get('path') or '/',
                 )
+                applied = True
             except Exception:
                 try:
                     LogicFromSite.cffi_session.cookies.set(name, c.get('value', ''))
+                    applied = True
                 except Exception:
                     pass
+        LogicFromSite._flaresolverr_applied = applied
 
     @staticmethod
     def _request_with_curl_cffi(
@@ -600,10 +601,12 @@ class LogicFromSite(object):
             req_headers['Referer'] = referer
         if use_flaresolverr and LogicFromSite.flaresolverr_ua:
             req_headers['User-Agent'] = LogicFromSite.flaresolverr_ua
-        if not cookie:
-            cookie = os.environ.get('TORRENTSEE_COOKIE')
-        if cookie:
-            req_headers['Cookie'] = cookie
+
+        # FlareSolverr 쿠키가 이미 적용된 상태면 수동 Cookie 헤더로 덮어쓰지 않음
+        if not (use_flaresolverr and LogicFromSite._flaresolverr_applied):
+            manual_cookie = cookie or os.environ.get('TORRENTSEE_COOKIE')
+            if manual_cookie:
+                req_headers['Cookie'] = manual_cookie
 
         kwargs = {
             'headers': req_headers if req_headers else None,
@@ -613,8 +616,9 @@ class LogicFromSite(object):
             kwargs['proxies'] = LogicFromSite.proxyes
 
         last_err = None
-        resp = None
         text = ''
+        need_solver = False
+
         for attempt in range(max_retries):
             try:
                 if LogicFromSite.cffi_session is None:
@@ -623,7 +627,8 @@ class LogicFromSite(object):
                 text = resp.text or ''
                 if not LogicFromSite._is_challenge_response(resp.status_code, text):
                     return text
-                logger.warning('Challenge (%s) on %s', resp.status_code, url)
+                logger.warning('Challenge (%s, len=%d) on %s', resp.status_code, len(text), url)
+                need_solver = True
                 break
             except Exception as e:
                 last_err = e
@@ -637,41 +642,43 @@ class LogicFromSite(object):
                 if attempt < max_retries - 1:
                     sleep(retry_delay)
 
-        solver_url = LogicFromSite._get_flaresolverr_url(flaresolverr_url) if use_flaresolverr else None
+        solver_url = LogicFromSite._get_flaresolverr_url(flaresolverr_url) if (use_flaresolverr and need_solver) else None
         if solver_url:
-            for attempt in range(1, LogicFromSite.flaresolverr_retries + 1):
-                try:
-                    sol = LogicFromSite._solve_with_flaresolverr(url, flaresolverr_url=solver_url)
-                    LogicFromSite._apply_flaresolverr_solution(sol)
+            with LogicFromSite._flaresolverr_lock:
+                for attempt in range(1, LogicFromSite.flaresolverr_retries + 1):
+                    try:
+                        sol = LogicFromSite._solve_with_flaresolverr(url, flaresolverr_url=solver_url)
+                        sol_html = (sol or {}).get('response') or ''
+                        LogicFromSite._apply_flaresolverr_solution(sol)
 
-                    verify_headers = {}
-                    if referer:
-                        verify_headers['Referer'] = referer
-                    if LogicFromSite.flaresolverr_ua:
-                        verify_headers['User-Agent'] = LogicFromSite.flaresolverr_ua
+                        # FlareSolverr가 이미 정상 HTML을 준 경우 불필요한 r2 재요청을 줄임
+                        if sol_html and not LogicFromSite._is_challenge_response(200, sol_html):
+                            return sol_html
 
-                    verify_kwargs = {
-                        'headers': verify_headers if verify_headers else None,
-                        'verify': False,
-                    }
-                    if LogicFromSite.proxyes:
-                        verify_kwargs['proxies'] = LogicFromSite.proxyes
+                        verify_headers = {}
+                        if referer:
+                            verify_headers['Referer'] = referer
+                        if LogicFromSite.flaresolverr_ua:
+                            verify_headers['User-Agent'] = LogicFromSite.flaresolverr_ua
 
-                    r2 = LogicFromSite.cffi_session.get(url, **verify_kwargs)
-                    text2 = r2.text or ''
-                    if not LogicFromSite._is_challenge_response(r2.status_code, text2):
-                        return text2
+                        verify_kwargs = {
+                            'headers': verify_headers if verify_headers else None,
+                            'verify': False,
+                        }
+                        if LogicFromSite.proxyes:
+                            verify_kwargs['proxies'] = LogicFromSite.proxyes
 
-                    sol_html = (sol or {}).get('response') or ''
-                    if sol_html and not LogicFromSite._is_challenge_response(200, sol_html):
-                        return sol_html
-                except Exception as e:
-                    logger.warning(
-                        'FlareSolverr retry %d/%d failed for %s: %s',
-                        attempt, LogicFromSite.flaresolverr_retries, url, e
-                    )
-                if attempt < LogicFromSite.flaresolverr_retries:
-                    sleep(attempt * 2)
+                        r2 = LogicFromSite.cffi_session.get(url, **verify_kwargs)
+                        text2 = r2.text or ''
+                        if not LogicFromSite._is_challenge_response(r2.status_code, text2):
+                            return text2
+                    except Exception as e:
+                        logger.warning(
+                            'FlareSolverr retry %d/%d failed for %s: %s',
+                            attempt, LogicFromSite.flaresolverr_retries, url, e
+                        )
+                    if attempt < LogicFromSite.flaresolverr_retries:
+                        sleep(attempt * 2)
 
         if last_err is not None and not text:
             raise last_err
@@ -737,33 +744,25 @@ class LogicFromSite(object):
             logger.error('Known..')
             if stream:
                 return None
+            if use_flaresolverr:
+                return ''
             data = LogicFromSite.get_data(url)
         return data
 
     @staticmethod
     def get_board_url(site_instance, board, page):
         try:
-            if board == "NONE":
-                board = ""
-            if 'BOARD_URL_RULE' in site_instance.info:
-                if site_instance.info['BOARD_URL_RULE'].find('{BOARD_NAME_1}') != -1:
-                    tmp = board.split(',')
-                    url = site_instance.info['BOARD_URL_RULE'].format(
-                        URL=site_instance.info['TORRENT_SITE_URL'],
-                        BOARD_NAME_1=tmp[0],
-                        BOARD_NAME_2=tmp[1],
-                        PAGE=page
-                    )
-                else:
-                    url = site_instance.info['BOARD_URL_RULE'].format(
-                        URL=site_instance.info['TORRENT_SITE_URL'],
-                        BOARD_NAME=board,
-                        PAGE=page
-                    )
-            else:
-                url = '%s/bbs/board.php?bo_table=%s&page=%s' % (site_instance.info['TORRENT_SITE_URL'], board, page)
-            return url
+            if board == 'NONE':
+                board = ''
+            base_url = (site_instance.info.get('TORRENT_SITE_URL') or '').rstrip('/')
+            rule = site_instance.info.get('BOARD_URL_RULE')
+            if rule:
+                return rule.format(URL=base_url, BOARD=board, PAGE=page)
+            if board:
+                sep = '&' if '?' in board else '?'
+                return f'{base_url}/{board.lstrip("/")}{sep}page={page}'
+            return f'{base_url}/?page={page}'
         except Exception as e:
             logger.error('Exception:%s', e)
             logger.error(traceback.format_exc())
-
+            return None
