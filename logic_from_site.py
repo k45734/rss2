@@ -780,14 +780,21 @@ class LogicFromSite(object):
             base_url = (info.get('TORRENT_SITE_URL') or '').rstrip('/')
             rule = info.get('BOARD_URL_RULE')
 
-            parts = str(board).split('&') if board else []
-            board_name_1 = parts[0] if len(parts) > 0 else ''
-            board_name_2 = parts[1] if len(parts) > 1 else ''
+            board_str = str(board).strip()
+            if '&' in board_str:
+                parts = board_str.split('&')
+            elif ',' in board_str:
+                parts = board_str.split(',')
+            else:
+                parts = [board_str] if board_str else []
+
+            board_name_1 = parts[0].strip() if len(parts) > 0 else ''
+            board_name_2 = parts[1].strip() if len(parts) > 1 else ''
 
             if rule:
                 fmt_kwargs = {
                     'URL': base_url,
-                    'BOARD': board,
+                    'BOARD': board_str,
                     'BOARD_NAME_1': board_name_1,
                     'BOARD_NAME_2': board_name_2,
                     'PAGE': page,
@@ -802,9 +809,11 @@ class LogicFromSite(object):
                     rule,
                 )
 
-            if board:
-                sep = '&' if '?' in board else '?'
-                return f'{base_url}/{board.lstrip("/")}{sep}page={page}'
+            if board_name_1 and board_name_2:
+                return f'{base_url}/topic/index?category1={board_name_1},&category{board_name_2}=&page={page}'
+            if board_str:
+                sep = '&' if '?' in board_str else '?'
+                return f'{base_url}/{board_str.lstrip("/")}{sep}page={page}'
             return f'{base_url}/?page={page}'
         except Exception as e:
             logger.error('Exception:%s', e)
