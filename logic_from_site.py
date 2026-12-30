@@ -77,6 +77,15 @@ class LogicFromSite(object):
         extra = info.get('EXTRA', [])
         return ('USE_FLARESOLVERR' in extra) or bool(info.get('USE_FLARESOLVERR'))
 
+    @staticmethod
+    def _extract_title_and_head(html_text):
+        if not html_text:
+            return '', ''
+        title_m = re.search(r'<title[^>]*>(.*?)</title>', html_text, re.S | re.I)
+        title_txt = re.sub(r'\s+', ' ', title_m.group(1)).strip() if title_m else ''
+        head_txt = re.sub(r'\s+', ' ', html_text[:300]).strip()
+        return title_txt[:120], head_txt[:300]
+
     # 스케줄러에서도 호출할 수 있고, 직접 RSS에서도 호출할 수 있다
     @staticmethod
     def get_list(site_instance, board, query=None, page=1, max_id=0, max_count=999, scheduler_instance=None):
@@ -191,11 +200,11 @@ class LogicFromSite(object):
             tmp = None
             tree = None
             lists = []
+            prev_len = None
 
             for retry in range(LogicFromSite.empty_list_retries + 1):
                 if retry > 0:
                     sleep(LogicFromSite.empty_list_retry_delay)
-                    # 빈 목록 재시도 시 세션 리셋으로 새 커넥션/쿠키 상태 유도
                     try:
                         if LogicFromSite.cffi_session is not None:
                             LogicFromSite.cffi_session.close()
@@ -220,12 +229,24 @@ class LogicFromSite(object):
 
                 tree = html.fromstring(tmp)
                 lists = LogicFromSite.__extract_list_nodes(tree, raw_xpath, list_tag)
-                logger.debug('Count : %s (len=%s, retry=%s)', len(lists), len(tmp), retry)
+                cur_len = len(tmp)
+                logger.debug('Count : %s (len=%s, retry=%s)', len(lists), cur_len, retry)
                 if len(lists) > 0:
                     break
 
+                title_txt, head_txt = LogicFromSite._extract_title_and_head(tmp)
+                logger.warning(
+                    'Empty XPath retry=%s len=%s title=%r head=%r',
+                    retry, cur_len, title_txt, head_txt
+                )
+                # 2회 연속 같은 길이의 빈 목록 페이지면 재시도를 조기 중단
+                if prev_len is not None and prev_len == cur_len and retry >= 1:
+                    logger.warning('Repeated identical empty-list length (%s), stop empty retries', cur_len)
+                    break
+                prev_len = cur_len
+
             if not tmp or len(lists) == 0:
-                logger.warning('No list nodes for %s after %s retries, skip page', url, LogicFromSite.empty_list_retries)
+                logger.warning('No list nodes for %s after retries, skip page', url)
                 continue
 
             for i in range(index_start, len(lists) + 1, index_step):
