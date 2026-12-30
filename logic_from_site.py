@@ -8,6 +8,7 @@ import io
 import threading
 import time
 from time import sleep
+from urllib.parse import urlparse
 
 # third-party
 import requests
@@ -44,18 +45,31 @@ headers = {
 class LogicFromSite(object):
     proxyes = None
     session = requests.Session()
+    solver_session = requests.Session()
     cffi_session = None
 
     # FlareSolverr / 재시도 설정
     flaresolverr_url = os.environ.get('FLARESOLVERR_URL', '').strip()
-    flaresolverr_retries = 5
-    flaresolverr_timeout_ms = 60000
+    flaresolverr_retries = 3
+    flaresolverr_timeout_ms = 45000
+    flaresolverr_cache_ttl = 300
+    http_timeout = 30
     flaresolverr_ua = None
     empty_list_retries = 2
-    empty_list_retry_delay = 3
+    empty_list_retry_delay = 2.0
     _flaresolverr_applied = False
     _flaresolverr_lock = threading.Lock()
+    _flaresolverr_cache = {}  # host -> {'expires': float, 'ua': str, 'cookies': list}
+    _host_sessions = {}     # host -> {'session': cffi_session, 'ua': str, 'applied': bool, 'profile_idx': int}
     _impersonate_profiles = ('chrome120', 'chrome116', 'chrome')
+    _transient_status_codes = (403, 408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524)
+
+    @staticmethod
+    def _get_host(url):
+        try:
+            return (urlparse(url).hostname or '').lower()
+        except Exception:
+            return ''
 
     @staticmethod
     def _create_cffi_session(profile=None):
@@ -68,6 +82,54 @@ class LogicFromSite(object):
             except Exception:
                 continue
         return cffi_requests.Session()
+
+    @staticmethod
+    def _get_or_create_host_session_locked(host, profile_idx=0):
+        entry = LogicFromSite._host_sessions.get(host)
+        if entry and entry.get('session') is not None:
+            return entry
+        profile = LogicFromSite._impersonate_profiles[profile_idx % len(LogicFromSite._impersonate_profiles)]
+        sess = LogicFromSite._create_cffi_session(profile)
+        entry = {
+            'session': sess,
+            'ua': None,
+            'applied': False,
+            'profile_idx': profile_idx,
+        }
+        LogicFromSite._host_sessions[host] = entry
+        LogicFromSite.cffi_session = sess
+        return entry
+
+    @staticmethod
+    def _reset_host_session_locked(host, clear_cache=False, bump_profile=False):
+        entry = LogicFromSite._host_sessions.pop(host, None)
+        next_idx = 0
+        if entry:
+            next_idx = (entry.get('profile_idx', 0) + (1 if bump_profile else 0)) % len(LogicFromSite._impersonate_profiles)
+            try:
+                if entry.get('session') is not None:
+                    entry['session'].close()
+            except Exception:
+                pass
+        if LogicFromSite.cffi_session is not None and (not entry or LogicFromSite.cffi_session is entry.get('session')):
+            try:
+                LogicFromSite.cffi_session.close()
+            except Exception:
+                pass
+            LogicFromSite.cffi_session = None
+        LogicFromSite._flaresolverr_applied = False
+        if clear_cache and host:
+            LogicFromSite._flaresolverr_cache.pop(host, None)
+        return next_idx
+
+    @staticmethod
+    def _reset_solver_session_locked():
+        try:
+            if LogicFromSite.solver_session is not None:
+                LogicFromSite.solver_session.close()
+        except Exception:
+            pass
+        LogicFromSite.solver_session = requests.Session()
 
     @staticmethod
     def _should_use_flaresolverr(site_instance):
@@ -109,13 +171,15 @@ class LogicFromSite(object):
             count = 0
             site_flaresolverr_url = site_instance.info.get('FLARESOLVERR_URL')
             use_flaresolverr = LogicFromSite._should_use_flaresolverr(site_instance)
+            extra = site_instance.info.get('EXTRA', [])
+            has_sleep_5 = 'SLEEP_5' in extra
+            delay = site_instance.info.get('DELAY')
+            cookie = site_instance.info.get('COOKIE')
+            use_selenium = 'USE_SELENIUM' in extra
+            selenium_tag = site_instance.info.get('SELENIUM_WAIT_TAG') if use_selenium else None
+
             for item in bbs_list:
                 try:
-                    cookie = site_instance.info.get('COOKIE')
-                    selenium_tag = None
-                    if 'USE_SELENIUM' in site_instance.info.get('EXTRA', []):
-                        selenium_tag = site_instance.info.get('SELENIUM_WAIT_TAG')
-
                     data = LogicFromSite.get_html(
                         item['url'],
                         cookie=cookie,
@@ -139,10 +203,10 @@ class LogicFromSite(object):
                     # Step 4. Torrent_info
                     item['torrent_info'] = LogicFromSite.__get_torrent_info(item['magnet'], scheduler_instance)
 
-                    if 'SLEEP_5' in site_instance.info.get('EXTRA', []):
+                    if has_sleep_5:
                         sleep(5)
-                    if 'DELAY' in site_instance.info:
-                        sleep(site_instance.info['DELAY'])
+                    if delay:
+                        sleep(delay)
                 except Exception as e:
                     logger.error('Exception:%s', e)
                     logger.error(traceback.format_exc())
@@ -179,7 +243,7 @@ class LogicFromSite(object):
 
         for p in range(max_page):
             if p > 0:
-                sleep(1)
+                sleep(0.5)
             url = LogicFromSite.get_board_url(site_instance, board, str(p + 1))
             if not url:
                 logger.warning('Invalid board URL for board=%s, page=%s, skip page', board, p + 1)
@@ -205,12 +269,9 @@ class LogicFromSite(object):
             for retry in range(LogicFromSite.empty_list_retries + 1):
                 if retry > 0:
                     sleep(LogicFromSite.empty_list_retry_delay)
-                    try:
-                        if LogicFromSite.cffi_session is not None:
-                            LogicFromSite.cffi_session.close()
-                    except Exception:
-                        pass
-                    LogicFromSite.cffi_session = None
+                    host = LogicFromSite._get_host(url)
+                    with LogicFromSite._flaresolverr_lock:
+                        LogicFromSite._reset_host_session_locked(host=host, clear_cache=True, bump_profile=True)
 
                 if 'USE_SELENIUM' in extra:
                     from system import SystemLogicSelenium
@@ -239,7 +300,6 @@ class LogicFromSite(object):
                     'Empty XPath retry=%s len=%s title=%r head=%r',
                     retry, cur_len, title_txt, head_txt
                 )
-                # 2회 연속 같은 길이의 빈 목록 페이지면 재시도를 조기 중단
                 if prev_len is not None and prev_len == cur_len and retry >= 1:
                     logger.warning('Repeated identical empty-list length (%s), stop empty retries', cur_len)
                     break
@@ -458,7 +518,7 @@ class LogicFromSite(object):
                                         continue
                                     byteio = io.BytesIO()
                                     try:
-                                        for chunk in resp.iter_content(1024):
+                                        for chunk in resp.iter_content(8192):
                                             byteio.write(chunk)
                                     finally:
                                         resp.close()
@@ -511,11 +571,11 @@ class LogicFromSite(object):
     def get_data(url):
         import ssl
         data = None
-        for _ in range(3):
+        for _ in range(2):
             try:
                 request = py_urllib2.Request(url, headers=headers)
                 logger.debug(url)
-                data = py_urllib2.urlopen(request).read()
+                data = py_urllib2.urlopen(request, timeout=LogicFromSite.http_timeout).read()
             except Exception as e:
                 logger.debug('Exception:%s', e)
                 logger.debug(traceback.format_exc())
@@ -525,18 +585,19 @@ class LogicFromSite(object):
                     ssl.SSLContext(ssl.PROTOCOL_TLSv1_3),
                 ):
                     try:
-                        data = py_urllib2.urlopen(request, headers=headers, context=ctx).read()
+                        data = py_urllib2.urlopen(
+                            request, headers=headers, context=ctx, timeout=LogicFromSite.http_timeout
+                        ).read()
                         break
                     except Exception:
                         pass
             if data is not None:
                 return data
-            sleep(5)
+            sleep(1)
 
     @staticmethod
     def set_proxy(scheduler_instance):
         try:
-            LogicFromSite.session.keep_alive = False
             flag = False
             proxy_url = ModelSetting.get('proxy_url')
 
@@ -575,7 +636,7 @@ class LogicFromSite(object):
 
     @staticmethod
     def _is_challenge_response(status_code, text):
-        if status_code in (451, 403, 503):
+        if status_code in LogicFromSite._transient_status_codes:
             return True
         low = (text or '').lower()
         return any(m in low for m in (
@@ -600,39 +661,44 @@ class LogicFromSite(object):
         if proxy_url:
             payload['proxy'] = {'url': proxy_url}
 
-        resp = requests.post(
-            f'{solver_base}/v1',
-            json=payload,
-            timeout=(LogicFromSite.flaresolverr_timeout_ms / 1000.0) + 15,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get('status') != 'ok':
-            raise RuntimeError(data.get('message') or 'FlareSolverr non-ok')
-        return data.get('solution') or {}
+        last_err = None
+        for solver_attempt in range(2):
+            try:
+                resp = LogicFromSite.solver_session.post(
+                    f'{solver_base}/v1',
+                    json=payload,
+                    timeout=(LogicFromSite.flaresolverr_timeout_ms / 1000.0) + 15,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                if data.get('status') != 'ok':
+                    raise RuntimeError(data.get('message') or 'FlareSolverr non-ok')
+                return data.get('solution') or {}
+            except Exception as e:
+                last_err = e
+                LogicFromSite._reset_solver_session_locked()
+                if solver_attempt == 0:
+                    sleep(1.0)
+        raise last_err
 
     @staticmethod
-    def _apply_flaresolverr_solution(solution):
-        if not solution or not HAS_CURL_CFFI:
-            return
+    def _apply_flaresolverr_solution_to_host(host, solution, url=None):
+        if not solution or not HAS_CURL_CFFI or not host:
+            return False
         ua = solution.get('userAgent')
-        if ua:
-            LogicFromSite.flaresolverr_ua = ua
-
-        try:
-            if LogicFromSite.cffi_session is not None:
-                LogicFromSite.cffi_session.close()
-        except Exception:
-            pass
-        LogicFromSite.cffi_session = LogicFromSite._create_cffi_session()
+        cookies = solution.get('cookies') or []
+        entry = LogicFromSite._get_or_create_host_session_locked(host)
+        sess = entry['session']
+        if sess is None:
+            return False
 
         applied = False
-        for c in solution.get('cookies') or []:
+        for c in cookies:
             name = c.get('name')
             if not name:
                 continue
             try:
-                LogicFromSite.cffi_session.cookies.set(
+                sess.cookies.set(
                     name,
                     c.get('value', ''),
                     domain=c.get('domain'),
@@ -641,32 +707,74 @@ class LogicFromSite(object):
                 applied = True
             except Exception:
                 try:
-                    LogicFromSite.cffi_session.cookies.set(name, c.get('value', ''))
+                    sess.cookies.set(name, c.get('value', ''))
                     applied = True
                 except Exception:
                     pass
+
+        entry['ua'] = ua
+        entry['applied'] = applied
+        LogicFromSite.flaresolverr_ua = ua
         LogicFromSite._flaresolverr_applied = applied
+        LogicFromSite.cffi_session = sess
+
+        if applied:
+            LogicFromSite._flaresolverr_cache[host] = {
+                'expires': time.time() + LogicFromSite.flaresolverr_cache_ttl,
+                'ua': ua,
+                'cookies': cookies,
+            }
+        return applied
+
+    @staticmethod
+    def _try_apply_cached_solution_locked(host, url):
+        if not HAS_CURL_CFFI or not host:
+            return False
+        entry = LogicFromSite._flaresolverr_cache.get(host)
+        if not entry or entry.get('expires', 0) <= time.time():
+            LogicFromSite._flaresolverr_cache.pop(host, None)
+            return False
+        host_sess = LogicFromSite._get_or_create_host_session_locked(host)
+        if host_sess.get('applied') and host_sess.get('session') is not None:
+            LogicFromSite.flaresolverr_ua = host_sess.get('ua')
+            LogicFromSite._flaresolverr_applied = True
+            LogicFromSite.cffi_session = host_sess['session']
+            return True
+        return LogicFromSite._apply_flaresolverr_solution_to_host(
+            host,
+            {'userAgent': entry.get('ua'), 'cookies': entry.get('cookies'), 'url': url},
+            url=url,
+        )
 
     @staticmethod
     def _request_with_curl_cffi(
         url,
         referer=None,
         cookie=None,
-        max_retries=5,
-        retry_delay=1.5,
+        max_retries=3,
+        retry_delay=0.8,
         flaresolverr_url=None,
         use_flaresolverr=False,
     ):
         if not url:
             raise ValueError('Empty URL for curl_cffi request')
 
+        host = LogicFromSite._get_host(url)
+        with LogicFromSite._flaresolverr_lock:
+            if use_flaresolverr:
+                LogicFromSite._try_apply_cached_solution_locked(host, url)
+            host_entry = LogicFromSite._get_or_create_host_session_locked(host)
+            sess = host_entry['session']
+            host_ua = host_entry.get('ua') if use_flaresolverr else None
+            host_applied = bool(host_entry.get('applied')) if use_flaresolverr else False
+
         req_headers = {}
         if referer:
             req_headers['Referer'] = referer
-        if use_flaresolverr and LogicFromSite.flaresolverr_ua:
-            req_headers['User-Agent'] = LogicFromSite.flaresolverr_ua
+        if host_ua:
+            req_headers['User-Agent'] = host_ua
 
-        if not (use_flaresolverr and LogicFromSite._flaresolverr_applied):
+        if not host_applied:
             manual_cookie = cookie or os.environ.get('TORRENTSEE_COOKIE')
             if manual_cookie:
                 req_headers['Cookie'] = manual_cookie
@@ -674,6 +782,7 @@ class LogicFromSite(object):
         kwargs = {
             'headers': req_headers if req_headers else None,
             'verify': False,
+            'timeout': LogicFromSite.http_timeout,
         }
         if LogicFromSite.proxyes:
             kwargs['proxies'] = LogicFromSite.proxyes
@@ -681,61 +790,73 @@ class LogicFromSite(object):
         last_err = None
         text = ''
         need_solver = False
+        effective_retries = 2 if use_flaresolverr else max_retries
 
-        for attempt in range(max_retries):
+        for attempt in range(effective_retries):
             try:
-                if LogicFromSite.cffi_session is None:
-                    profile = LogicFromSite._impersonate_profiles[attempt % len(LogicFromSite._impersonate_profiles)]
-                    LogicFromSite.cffi_session = LogicFromSite._create_cffi_session(profile)
-                resp = LogicFromSite.cffi_session.get(url, **kwargs)
+                resp = sess.get(url, **kwargs)
                 text = resp.text or ''
                 logger.info('HTTP %s (len=%d) %s', resp.status_code, len(text), url)
-                if resp.status_code == 403:
-                    logger.warning('HTTP 403 Forbidden on %s', url)
                 if not LogicFromSite._is_challenge_response(resp.status_code, text):
                     return text
-                logger.warning('Challenge/Block (%s, len=%d) on %s', resp.status_code, len(text), url)
+                logger.warning('Challenge/Transient (%s, len=%d) on %s', resp.status_code, len(text), url)
                 need_solver = True
-                break
+                with LogicFromSite._flaresolverr_lock:
+                    next_idx = LogicFromSite._reset_host_session_locked(
+                        host=host,
+                        clear_cache=(attempt >= 1),
+                        bump_profile=True,
+                    )
+                    host_entry = LogicFromSite._get_or_create_host_session_locked(host, profile_idx=next_idx)
+                    sess = host_entry['session']
+                if use_flaresolverr:
+                    break
+                if attempt < effective_retries - 1:
+                    sleep(retry_delay * (attempt + 1))
             except Exception as e:
                 last_err = e
                 need_solver = True
-                logger.warning('CURL/EXC attempt %d/%d for %s: %s', attempt + 1, max_retries, url, e)
-                try:
-                    if LogicFromSite.cffi_session is not None:
-                        LogicFromSite.cffi_session.close()
-                except Exception:
-                    pass
-                LogicFromSite.cffi_session = None
-                if attempt < max_retries - 1:
-                    sleep(retry_delay)
+                logger.warning('CURL/EXC attempt %d/%d for %s: %s', attempt + 1, effective_retries, url, e)
+                with LogicFromSite._flaresolverr_lock:
+                    next_idx = LogicFromSite._reset_host_session_locked(
+                        host=host,
+                        clear_cache=False,
+                        bump_profile=True,
+                    )
+                    host_entry = LogicFromSite._get_or_create_host_session_locked(host, profile_idx=next_idx)
+                    sess = host_entry['session']
+                if attempt < effective_retries - 1:
+                    sleep(retry_delay * (attempt + 1))
 
         solver_url = LogicFromSite._get_flaresolverr_url(flaresolverr_url) if (use_flaresolverr and need_solver) else None
         if solver_url:
             with LogicFromSite._flaresolverr_lock:
+                LogicFromSite._reset_host_session_locked(host=host, clear_cache=True, bump_profile=False)
                 for attempt in range(1, LogicFromSite.flaresolverr_retries + 1):
                     try:
                         sol = LogicFromSite._solve_with_flaresolverr(url, flaresolverr_url=solver_url)
                         sol_html = (sol or {}).get('response') or ''
-                        LogicFromSite._apply_flaresolverr_solution(sol)
+                        LogicFromSite._apply_flaresolverr_solution_to_host(host, sol, url=url)
 
                         if sol_html and not LogicFromSite._is_challenge_response(200, sol_html):
                             return sol_html
 
+                        host_entry = LogicFromSite._get_or_create_host_session_locked(host)
                         verify_headers = {}
                         if referer:
                             verify_headers['Referer'] = referer
-                        if LogicFromSite.flaresolverr_ua:
-                            verify_headers['User-Agent'] = LogicFromSite.flaresolverr_ua
+                        if host_entry.get('ua'):
+                            verify_headers['User-Agent'] = host_entry['ua']
 
                         verify_kwargs = {
                             'headers': verify_headers if verify_headers else None,
                             'verify': False,
+                            'timeout': LogicFromSite.http_timeout,
                         }
                         if LogicFromSite.proxyes:
                             verify_kwargs['proxies'] = LogicFromSite.proxyes
 
-                        r2 = LogicFromSite.cffi_session.get(url, **verify_kwargs)
+                        r2 = host_entry['session'].get(url, **verify_kwargs)
                         text2 = r2.text or ''
                         logger.info('HTTP-FS %s (len=%d) %s', r2.status_code, len(text2), url)
                         if not LogicFromSite._is_challenge_response(r2.status_code, text2):
@@ -745,8 +866,9 @@ class LogicFromSite(object):
                             'FlareSolverr retry %d/%d failed for %s: %s',
                             attempt, LogicFromSite.flaresolverr_retries, url, e
                         )
+                        LogicFromSite._reset_host_session_locked(host=host, clear_cache=True, bump_profile=True)
                     if attempt < LogicFromSite.flaresolverr_retries:
-                        sleep(min(attempt * 2, 10))
+                        sleep(min(attempt * 1.5, 4))
 
         if last_err is not None and not text:
             raise last_err
@@ -777,11 +899,20 @@ class LogicFromSite(object):
 
                 if LogicFromSite.proxyes:
                     page_content = LogicFromSite.session.get(
-                        url, headers=req_headers, proxies=LogicFromSite.proxyes, stream=True, verify=False
+                        url,
+                        headers=req_headers,
+                        proxies=LogicFromSite.proxyes,
+                        stream=True,
+                        verify=False,
+                        timeout=LogicFromSite.http_timeout,
                     )
                 else:
                     page_content = LogicFromSite.session.get(
-                        url, headers=req_headers, stream=True, verify=False
+                        url,
+                        headers=req_headers,
+                        stream=True,
+                        verify=False,
+                        timeout=LogicFromSite.http_timeout,
                     )
                 return page_content
             else:
@@ -790,7 +921,7 @@ class LogicFromSite(object):
                         url,
                         referer=referer,
                         cookie=cookie,
-                        max_retries=5,
+                        max_retries=3,
                         flaresolverr_url=flaresolverr_url,
                         use_flaresolverr=use_flaresolverr,
                     )
@@ -802,11 +933,20 @@ class LogicFromSite(object):
 
                     if LogicFromSite.proxyes:
                         page_content = LogicFromSite.session.get(
-                            url, headers=req_headers, proxies=LogicFromSite.proxyes, stream=False, verify=False
+                            url,
+                            headers=req_headers,
+                            proxies=LogicFromSite.proxyes,
+                            stream=False,
+                            verify=False,
+                            timeout=LogicFromSite.http_timeout,
                         )
                     else:
                         page_content = LogicFromSite.session.get(
-                            url, headers=req_headers, stream=False, verify=False
+                            url,
+                            headers=req_headers,
+                            stream=False,
+                            verify=False,
+                            timeout=LogicFromSite.http_timeout,
                         )
                     logger.info('HTTP-REQ %s (len=%d) %s', page_content.status_code, len(page_content.text or ''), url)
                     data = page_content.text
@@ -816,9 +956,7 @@ class LogicFromSite(object):
             logger.error('Known..')
             if stream:
                 return None
-            if use_flaresolverr:
-                return ''
-            data = LogicFromSite.get_data(url)
+            data = LogicFromSite.get_data(url) or ''
         return data
 
     @staticmethod
