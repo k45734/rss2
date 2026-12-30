@@ -46,11 +46,13 @@ class LogicFromSite(object):
     session = requests.Session()
     cffi_session = None
 
-    # FlareSolverr 설정
+    # FlareSolverr / 재시도 설정
     flaresolverr_url = os.environ.get('FLARESOLVERR_URL', '').strip()
     flaresolverr_retries = 5
     flaresolverr_timeout_ms = 60000
     flaresolverr_ua = None
+    empty_list_retries = 2
+    empty_list_retry_delay = 3
     _flaresolverr_applied = False
     _flaresolverr_lock = threading.Lock()
     _impersonate_profiles = ('chrome120', 'chrome116', 'chrome')
@@ -148,6 +150,12 @@ class LogicFromSite(object):
             return None
 
     @staticmethod
+    def __extract_list_nodes(tree, raw_xpath, list_tag):
+        if 'customer_table' in raw_xpath:
+            return tree.xpath("//ul[contains(@class,'customer_table')]/li[ul[contains(@class,'td')]]")
+        return tree.xpath(list_tag)
+
+    @staticmethod
     def __get_bbs_list(site_instance, board, max_page, max_id, xpath_dict, is_test=False):
         bbs_list = []
         extra = site_instance.info.get('EXTRA', [])
@@ -180,29 +188,45 @@ class LogicFromSite(object):
             logger.debug('list_tag : %s', list_tag)
             logger.debug('Url : %s', url)
 
-            if 'USE_SELENIUM' in extra:
-                from system import SystemLogicSelenium
-                tmp = SystemLogicSelenium.get_pagesoruce_by_selenium(url, list_tag)
-            else:
-                tmp = LogicFromSite.get_html(
-                    url,
-                    cookie=cookie,
-                    flaresolverr_url=site_flaresolverr_url,
-                    use_flaresolverr=use_flaresolverr,
-                )
+            tmp = None
+            tree = None
+            lists = []
 
-            if not tmp:
-                logger.warning('Empty HTML for %s, skip page', url)
+            for retry in range(LogicFromSite.empty_list_retries + 1):
+                if retry > 0:
+                    sleep(LogicFromSite.empty_list_retry_delay)
+                    # 빈 목록 재시도 시 세션 리셋으로 새 커넥션/쿠키 상태 유도
+                    try:
+                        if LogicFromSite.cffi_session is not None:
+                            LogicFromSite.cffi_session.close()
+                    except Exception:
+                        pass
+                    LogicFromSite.cffi_session = None
+
+                if 'USE_SELENIUM' in extra:
+                    from system import SystemLogicSelenium
+                    tmp = SystemLogicSelenium.get_pagesoruce_by_selenium(url, list_tag)
+                else:
+                    tmp = LogicFromSite.get_html(
+                        url,
+                        cookie=cookie,
+                        flaresolverr_url=site_flaresolverr_url,
+                        use_flaresolverr=use_flaresolverr,
+                    )
+
+                if not tmp:
+                    logger.warning('Empty HTML for %s (retry=%s)', url, retry)
+                    continue
+
+                tree = html.fromstring(tmp)
+                lists = LogicFromSite.__extract_list_nodes(tree, raw_xpath, list_tag)
+                logger.debug('Count : %s (len=%s, retry=%s)', len(lists), len(tmp), retry)
+                if len(lists) > 0:
+                    break
+
+            if not tmp or len(lists) == 0:
+                logger.warning('No list nodes for %s after %s retries, skip page', url, LogicFromSite.empty_list_retries)
                 continue
-
-            tree = html.fromstring(tmp)
-
-            if 'customer_table' in raw_xpath:
-                lists = tree.xpath("//ul[contains(@class,'customer_table')]/li[ul[contains(@class,'td')]]")
-            else:
-                lists = tree.xpath(list_tag)
-
-            logger.debug('Count : %s', len(lists))
 
             for i in range(index_start, len(lists) + 1, index_step):
                 try:
@@ -644,15 +668,18 @@ class LogicFromSite(object):
                     LogicFromSite.cffi_session = LogicFromSite._create_cffi_session(profile)
                 resp = LogicFromSite.cffi_session.get(url, **kwargs)
                 text = resp.text or ''
+                logger.info('HTTP %s (len=%d) %s', resp.status_code, len(text), url)
+                if resp.status_code == 403:
+                    logger.warning('HTTP 403 Forbidden on %s', url)
                 if not LogicFromSite._is_challenge_response(resp.status_code, text):
                     return text
-                logger.warning('Challenge (%s, len=%d) on %s', resp.status_code, len(text), url)
+                logger.warning('Challenge/Block (%s, len=%d) on %s', resp.status_code, len(text), url)
                 need_solver = True
                 break
             except Exception as e:
                 last_err = e
                 need_solver = True
-                logger.warning('curl_cffi attempt %d/%d failed for %s: %s', attempt + 1, max_retries, url, e)
+                logger.warning('CURL/EXC attempt %d/%d for %s: %s', attempt + 1, max_retries, url, e)
                 try:
                     if LogicFromSite.cffi_session is not None:
                         LogicFromSite.cffi_session.close()
@@ -689,6 +716,7 @@ class LogicFromSite(object):
 
                         r2 = LogicFromSite.cffi_session.get(url, **verify_kwargs)
                         text2 = r2.text or ''
+                        logger.info('HTTP-FS %s (len=%d) %s', r2.status_code, len(text2), url)
                         if not LogicFromSite._is_challenge_response(r2.status_code, text2):
                             return text2
                     except Exception as e:
@@ -759,6 +787,7 @@ class LogicFromSite(object):
                         page_content = LogicFromSite.session.get(
                             url, headers=req_headers, stream=False, verify=False
                         )
+                    logger.info('HTTP-REQ %s (len=%d) %s', page_content.status_code, len(page_content.text or ''), url)
                     data = page_content.text
         except Exception as e:
             logger.error('Exception:%s', e)
