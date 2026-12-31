@@ -703,7 +703,8 @@ class LogicFromSite(object):
                 raise RuntimeError(data.get('message') or 'FlareSolverr non-ok')
             return data.get('solution') or {}
         except Exception:
-            LogicFromSite._reset_solver_session_locked()
+            with LogicFromSite._flaresolverr_lock:
+                LogicFromSite._reset_solver_session_locked()
             raise
 
     @staticmethod
@@ -786,6 +787,7 @@ class LogicFromSite(object):
 
         host = LogicFromSite._get_host(url)
         manual_cookie = (cookie or os.environ.get('TORRENTSEE_COOKIE') or '').strip()
+        active_proxies = dict(LogicFromSite.proxyes) if LogicFromSite.proxyes else None
 
         with LogicFromSite._flaresolverr_lock:
             cached_applied = False
@@ -812,8 +814,8 @@ class LogicFromSite(object):
             'verify': False,
             'timeout': LogicFromSite.http_timeout,
         }
-        if LogicFromSite.proxyes:
-            kwargs['proxies'] = LogicFromSite.proxyes
+        if active_proxies:
+            kwargs['proxies'] = active_proxies
 
         last_err = None
         text = ''
@@ -822,6 +824,8 @@ class LogicFromSite(object):
 
         for attempt in range(effective_retries):
             try:
+                if sess is None:
+                    raise RuntimeError('Session is closed, cannot send request.')
                 resp = sess.get(url, **kwargs)
                 text = resp.text or ''
                 logger.info('HTTP %s (len=%d) %s', resp.status_code, len(text), url)
@@ -846,17 +850,28 @@ class LogicFromSite(object):
                 last_err = e
                 need_solver = True
                 logger.warning('CURL/EXC attempt %d/%d for %s: %s', attempt + 1, effective_retries, url, e)
+                is_closed = 'session is closed' in str(e).lower()
                 with LogicFromSite._flaresolverr_lock:
                     next_idx = LogicFromSite._reset_host_session_locked(
                         host=host,
                         clear_cache=False,
-                        bump_profile=True,
+                        bump_profile=not is_closed,
                     )
                     host_entry = LogicFromSite._get_or_create_host_session_locked(host, profile_idx=next_idx)
                     sess = host_entry['session']
                     if manual_cookie:
                         LogicFromSite._apply_manual_cookie_to_session(sess, host, manual_cookie)
                         host_entry['cookie_applied'] = True
+                if is_closed:
+                    try:
+                        resp = sess.get(url, **kwargs)
+                        text = resp.text or ''
+                        logger.info('HTTP-RECOVER %s (len=%d) %s', resp.status_code, len(text), url)
+                        if not LogicFromSite._is_challenge_response(resp.status_code, text):
+                            return text
+                    except Exception as e2:
+                        last_err = e2
+                        logger.warning('CURL/RECOVER failed for %s: %s', url, e2)
                 if attempt < effective_retries - 1:
                     sleep(retry_delay * (attempt + 1))
 
@@ -864,43 +879,47 @@ class LogicFromSite(object):
         if solver_url:
             with LogicFromSite._flaresolverr_lock:
                 LogicFromSite._reset_host_session_locked(host=host, clear_cache=True, bump_profile=False)
-                for attempt in range(1, LogicFromSite.flaresolverr_retries + 1):
-                    try:
-                        sol = LogicFromSite._solve_with_flaresolverr(url, flaresolverr_url=solver_url)
-                        sol_html = (sol or {}).get('response') or ''
+            for attempt in range(1, LogicFromSite.flaresolverr_retries + 1):
+                try:
+                    sol = LogicFromSite._solve_with_flaresolverr(url, flaresolverr_url=solver_url)
+                    sol_html = (sol or {}).get('response') or ''
+                    with LogicFromSite._flaresolverr_lock:
                         LogicFromSite._apply_flaresolverr_solution_to_host(host, sol, url=url)
-
-                        if sol_html and not LogicFromSite._is_challenge_response(200, sol_html):
-                            return sol_html
-
                         host_entry = LogicFromSite._get_or_create_host_session_locked(host)
-                        verify_headers = {}
-                        if referer:
-                            verify_headers['Referer'] = referer
-                        if host_entry.get('ua'):
-                            verify_headers['User-Agent'] = host_entry['ua']
+                        verify_sess = host_entry['session']
+                        verify_ua = host_entry.get('ua')
 
-                        verify_kwargs = {
-                            'headers': verify_headers if verify_headers else None,
-                            'verify': False,
-                            'timeout': LogicFromSite.http_timeout,
-                        }
-                        if LogicFromSite.proxyes:
-                            verify_kwargs['proxies'] = LogicFromSite.proxyes
+                    if sol_html and not LogicFromSite._is_challenge_response(200, sol_html):
+                        return sol_html
 
-                        r2 = host_entry['session'].get(url, **verify_kwargs)
-                        text2 = r2.text or ''
-                        logger.info('HTTP-FS %s (len=%d) %s', r2.status_code, len(text2), url)
-                        if not LogicFromSite._is_challenge_response(r2.status_code, text2):
-                            return text2
-                    except Exception as e:
-                        logger.warning(
-                            'FlareSolverr retry %d/%d failed for %s: %s',
-                            attempt, LogicFromSite.flaresolverr_retries, url, e
-                        )
+                    verify_headers = {}
+                    if referer:
+                        verify_headers['Referer'] = referer
+                    if verify_ua:
+                        verify_headers['User-Agent'] = verify_ua
+
+                    verify_kwargs = {
+                        'headers': verify_headers if verify_headers else None,
+                        'verify': False,
+                        'timeout': LogicFromSite.http_timeout,
+                    }
+                    if active_proxies:
+                        verify_kwargs['proxies'] = active_proxies
+
+                    r2 = verify_sess.get(url, **verify_kwargs)
+                    text2 = r2.text or ''
+                    logger.info('HTTP-FS %s (len=%d) %s', r2.status_code, len(text2), url)
+                    if not LogicFromSite._is_challenge_response(r2.status_code, text2):
+                        return text2
+                except Exception as e:
+                    logger.warning(
+                        'FlareSolverr retry %d/%d failed for %s: %s',
+                        attempt, LogicFromSite.flaresolverr_retries, url, e
+                    )
+                    with LogicFromSite._flaresolverr_lock:
                         LogicFromSite._reset_host_session_locked(host=host, clear_cache=True, bump_profile=True)
-                    if attempt < LogicFromSite.flaresolverr_retries:
-                        sleep(min(attempt * 1.5, 4))
+                if attempt < LogicFromSite.flaresolverr_retries:
+                    sleep(min(attempt * 1.5, 4))
 
         if last_err is not None and not text:
             raise last_err
