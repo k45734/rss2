@@ -51,7 +51,7 @@ class LogicFromSite(object):
     # FlareSolverr / 재시도 설정 (타임아웃 방지 및 쿠키/세션 우선)
     flaresolverr_url = os.environ.get('FLARESOLVERR_URL', '').strip()
     flaresolverr_retries = 1
-    flaresolverr_timeout_ms = 60000
+    flaresolverr_timeout_ms = 120000
     flaresolverr_cache_ttl = 600
     http_timeout = 30
     flaresolverr_ua = None
@@ -695,7 +695,7 @@ class LogicFromSite(object):
             resp = LogicFromSite.solver_session.post(
                 f'{solver_base}/v1',
                 json=payload,
-                timeout=(LogicFromSite.flaresolverr_timeout_ms / 1000.0) + 10,
+                timeout=(LogicFromSite.flaresolverr_timeout_ms / 1000.0) + 15,
             )
             resp.raise_for_status()
             data = resp.json()
