@@ -48,11 +48,11 @@ class LogicFromSite(object):
     solver_session = requests.Session()
     cffi_session = None
 
-    # FlareSolverr / 재시도 설정
+    # FlareSolverr / 재시도 설정 (타임아웃 방지 및 쿠키/세션 우선)
     flaresolverr_url = os.environ.get('FLARESOLVERR_URL', '').strip()
     flaresolverr_retries = 1
-    flaresolverr_timeout_ms = 45000
-    flaresolverr_cache_ttl = 300
+    flaresolverr_timeout_ms = 60000
+    flaresolverr_cache_ttl = 600
     http_timeout = 30
     flaresolverr_ua = None
     empty_list_retries = 2
@@ -60,7 +60,7 @@ class LogicFromSite(object):
     _flaresolverr_applied = False
     _flaresolverr_lock = threading.Lock()
     _flaresolverr_cache = {}  # host -> {'expires': float, 'ua': str, 'cookies': list}
-    _host_sessions = {}     # host -> {'session': cffi_session, 'ua': str, 'applied': bool, 'profile_idx': int}
+    _host_sessions = {}     # host -> {'session': cffi_session, 'ua': str, 'applied': bool, 'cookie_applied': bool, 'profile_idx': int}
     _impersonate_profiles = ('chrome120', 'chrome116', 'chrome')
     _transient_status_codes = (403, 408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524)
 
@@ -84,6 +84,40 @@ class LogicFromSite(object):
         return cffi_requests.Session()
 
     @staticmethod
+    def _parse_cookie_pairs(cookie_str):
+        pairs = []
+        if not cookie_str:
+            return pairs
+        for part in str(cookie_str).split(';'):
+            part = part.strip()
+            if not part or '=' not in part:
+                continue
+            name, value = part.split('=', 1)
+            name = name.strip()
+            if name:
+                pairs.append((name, value.strip()))
+        return pairs
+
+    @staticmethod
+    def _apply_manual_cookie_to_session(sess, host, cookie_str):
+        if sess is None or not cookie_str:
+            return False
+        applied = False
+        for name, value in LogicFromSite._parse_cookie_pairs(cookie_str):
+            for kwargs in (
+                {'domain': host, 'path': '/'},
+                {'path': '/'},
+                {},
+            ):
+                try:
+                    sess.cookies.set(name, value, **kwargs)
+                    applied = True
+                    break
+                except Exception:
+                    continue
+        return applied
+
+    @staticmethod
     def _get_or_create_host_session_locked(host, profile_idx=0):
         entry = LogicFromSite._host_sessions.get(host)
         if entry and entry.get('session') is not None:
@@ -94,6 +128,7 @@ class LogicFromSite(object):
             'session': sess,
             'ua': None,
             'applied': False,
+            'cookie_applied': False,
             'profile_idx': profile_idx,
         }
         LogicFromSite._host_sessions[host] = entry
@@ -752,12 +787,18 @@ class LogicFromSite(object):
             raise ValueError('Empty URL for curl_cffi request')
 
         host = LogicFromSite._get_host(url)
+        manual_cookie = (cookie or os.environ.get('TORRENTSEE_COOKIE') or '').strip()
+
         with LogicFromSite._flaresolverr_lock:
+            cached_applied = False
             if use_flaresolverr:
-                LogicFromSite._try_apply_cached_solution_locked(host, url)
+                cached_applied = LogicFromSite._try_apply_cached_solution_locked(host, url)
             host_entry = LogicFromSite._get_or_create_host_session_locked(host)
             sess = host_entry['session']
-            host_ua = host_entry.get('ua') if use_flaresolverr else None
+            if manual_cookie and not host_entry.get('cookie_applied'):
+                LogicFromSite._apply_manual_cookie_to_session(sess, host, manual_cookie)
+                host_entry['cookie_applied'] = True
+            host_ua = host_entry.get('ua') if (use_flaresolverr and cached_applied) else None
             host_applied = bool(host_entry.get('applied')) if use_flaresolverr else False
 
         req_headers = {}
@@ -765,11 +806,8 @@ class LogicFromSite(object):
             req_headers['Referer'] = referer
         if host_ua:
             req_headers['User-Agent'] = host_ua
-
-        if not host_applied:
-            manual_cookie = cookie or os.environ.get('TORRENTSEE_COOKIE')
-            if manual_cookie:
-                req_headers['Cookie'] = manual_cookie
+        if manual_cookie and not host_applied:
+            req_headers['Cookie'] = manual_cookie
 
         kwargs = {
             'headers': req_headers if req_headers else None,
@@ -782,7 +820,7 @@ class LogicFromSite(object):
         last_err = None
         text = ''
         need_solver = False
-        effective_retries = 2 if use_flaresolverr else max_retries
+        effective_retries = max_retries
 
         for attempt in range(effective_retries):
             try:
@@ -801,8 +839,9 @@ class LogicFromSite(object):
                     )
                     host_entry = LogicFromSite._get_or_create_host_session_locked(host, profile_idx=next_idx)
                     sess = host_entry['session']
-                if use_flaresolverr:
-                    break
+                    if manual_cookie:
+                        LogicFromSite._apply_manual_cookie_to_session(sess, host, manual_cookie)
+                        host_entry['cookie_applied'] = True
                 if attempt < effective_retries - 1:
                     sleep(retry_delay * (attempt + 1))
             except Exception as e:
@@ -817,6 +856,9 @@ class LogicFromSite(object):
                     )
                     host_entry = LogicFromSite._get_or_create_host_session_locked(host, profile_idx=next_idx)
                     sess = host_entry['session']
+                    if manual_cookie:
+                        LogicFromSite._apply_manual_cookie_to_session(sess, host, manual_cookie)
+                        host_entry['cookie_applied'] = True
                 if attempt < effective_retries - 1:
                     sleep(retry_delay * (attempt + 1))
 
