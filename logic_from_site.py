@@ -50,7 +50,7 @@ class LogicFromSite(object):
 
     # FlareSolverr / 재시도 설정
     flaresolverr_url = os.environ.get('FLARESOLVERR_URL', '').strip()
-    flaresolverr_retries = 3
+    flaresolverr_retries = 1
     flaresolverr_timeout_ms = 45000
     flaresolverr_cache_ttl = 300
     http_timeout = 30
