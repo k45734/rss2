@@ -55,7 +55,7 @@ class LogicFromSite(object):
     flaresolverr_cache_ttl = 600
     http_timeout = 30
     flaresolverr_ua = None
-    empty_list_retries = 2
+    empty_list_retries = 0
     empty_list_retry_delay = 2.0
     _flaresolverr_applied = False
     _flaresolverr_lock = threading.Lock()
@@ -335,6 +335,9 @@ class LogicFromSite(object):
                     'Empty XPath retry=%s len=%s title=%r head=%r',
                     retry, cur_len, title_txt, head_txt
                 )
+                if LogicFromSite._is_challenge_response(200, tmp):
+                    logger.warning('Challenge page detected on empty list, stop empty retries')
+                    break
                 if prev_len is not None and prev_len == cur_len and retry >= 1:
                     logger.warning('Repeated identical empty-list length (%s), stop empty retries', cur_len)
                     break
@@ -688,25 +691,20 @@ class LogicFromSite(object):
         if proxy_url:
             payload['proxy'] = {'url': proxy_url}
 
-        last_err = None
-        for solver_attempt in range(2):
-            try:
-                resp = LogicFromSite.solver_session.post(
-                    f'{solver_base}/v1',
-                    json=payload,
-                    timeout=(LogicFromSite.flaresolverr_timeout_ms / 1000.0) + 15,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                if data.get('status') != 'ok':
-                    raise RuntimeError(data.get('message') or 'FlareSolverr non-ok')
-                return data.get('solution') or {}
-            except Exception as e:
-                last_err = e
-                LogicFromSite._reset_solver_session_locked()
-                if solver_attempt == 0:
-                    sleep(1.0)
-        raise last_err
+        try:
+            resp = LogicFromSite.solver_session.post(
+                f'{solver_base}/v1',
+                json=payload,
+                timeout=(LogicFromSite.flaresolverr_timeout_ms / 1000.0) + 10,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get('status') != 'ok':
+                raise RuntimeError(data.get('message') or 'FlareSolverr non-ok')
+            return data.get('solution') or {}
+        except Exception:
+            LogicFromSite._reset_solver_session_locked()
+            raise
 
     @staticmethod
     def _apply_flaresolverr_solution_to_host(host, solution, url=None):
