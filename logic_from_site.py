@@ -571,29 +571,21 @@ class LogicFromSite(object):
     def get_data(url):
         import ssl
         data = None
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
         for _ in range(2):
             try:
                 request = py_urllib2.Request(url, headers=headers)
                 logger.debug(url)
-                data = py_urllib2.urlopen(request, timeout=LogicFromSite.http_timeout).read()
+                data = py_urllib2.urlopen(request, context=ctx, timeout=LogicFromSite.http_timeout).read()
+                if data is not None:
+                    return data
             except Exception as e:
                 logger.debug('Exception:%s', e)
                 logger.debug(traceback.format_exc())
-                for ctx in (
-                    ssl.SSLContext(ssl.PROTOCOL_TLSv1),
-                    ssl.SSLContext(ssl.PROTOCOL_TLSv1_2),
-                    ssl.SSLContext(ssl.PROTOCOL_TLSv1_3),
-                ):
-                    try:
-                        data = py_urllib2.urlopen(
-                            request, headers=headers, context=ctx, timeout=LogicFromSite.http_timeout
-                        ).read()
-                        break
-                    except Exception:
-                        pass
-            if data is not None:
-                return data
             sleep(1)
+        return data
 
     @staticmethod
     def set_proxy(scheduler_instance):
